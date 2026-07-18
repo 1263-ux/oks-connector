@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 import threading
 import zipfile
@@ -31,6 +32,18 @@ from urllib.parse import urlparse
 SCHEMA_VERSION = "raw-multimodal/v0.1"
 PLUGIN_VERSION = "0.1.0"
 _WATCH_OVERRIDE_LOCK = threading.Lock()
+
+
+def emit_json(value: Any, *, indent: int | None = None) -> None:
+    """Write UTF-8 JSON without depending on the Windows console code page."""
+    payload = json.dumps(value, ensure_ascii=False, indent=indent) + "\n"
+    buffer = getattr(sys.stdout, "buffer", None)
+    if buffer is not None:
+        buffer.write(payload.encode("utf-8"))
+        buffer.flush()
+        return
+    sys.stdout.write(payload)
+    sys.stdout.flush()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2273,7 +2286,7 @@ def bundle_protocol_result(bundle: Path) -> dict[str, Any]:
 
 def emit_bundle(bundle: Path) -> int:
     result = bundle_protocol_result(bundle)
-    print(json.dumps(result, ensure_ascii=False))
+    emit_json(result)
     return 0 if result["status"] == "ok" else 2
 
 
@@ -2307,25 +2320,22 @@ def main() -> int:
         if args.command == "image":
             return emit_bundle(run_image(args))
         if args.command == "route":
-            print(json.dumps(route_plan(args.source), ensure_ascii=False, indent=2))
+            emit_json(route_plan(args.source), indent=2)
             return 0
         if args.command == "validate":
             report = validate_bundle(args.bundle)
-            print(json.dumps(report, ensure_ascii=False, indent=2))
+            emit_json(report, indent=2)
             return 0 if report["valid"] else 2
         raise AssertionError(args.command)
     except Exception as exc:  # CLI boundary: failures must remain machine-readable.
-        print(
-            json.dumps(
-                {
-                    "status": "error",
-                    "contract": SCHEMA_VERSION,
-                    "plugin_version": PLUGIN_VERSION,
-                    "error_type": type(exc).__name__,
-                    "error": str(exc),
-                },
-                ensure_ascii=False,
-            )
+        emit_json(
+            {
+                "status": "error",
+                "contract": SCHEMA_VERSION,
+                "plugin_version": PLUGIN_VERSION,
+                "error_type": type(exc).__name__,
+                "error": str(exc),
+            }
         )
         return 1
 

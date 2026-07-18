@@ -1,6 +1,8 @@
 import importlib.util
+import io
 import json
 import sys
+import tomllib
 import zipfile
 from argparse import Namespace
 from pathlib import Path
@@ -12,6 +14,30 @@ SPEC = importlib.util.spec_from_file_location("raw_bundle_adapter", MODULE_PATH)
 assert SPEC and SPEC.loader
 adapter = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(adapter)
+
+
+def test_emit_json_writes_unicode_as_utf8_bytes(monkeypatch):
+    class BinaryStdout:
+        def __init__(self):
+            self.buffer = io.BytesIO()
+
+    stdout = BinaryStdout()
+    monkeypatch.setattr(sys, "stdout", stdout)
+
+    adapter.emit_json({"formula": "x₀ + 中文"})
+
+    payload = stdout.buffer.getvalue()
+    assert payload.endswith(b"\n")
+    assert json.loads(payload.decode("utf-8")) == {"formula": "x₀ + 中文"}
+
+
+def test_watch_extra_declares_perception_dependencies():
+    pyproject = MODULE_PATH.parents[1] / "pyproject.toml"
+    config = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    dependencies = config["project"]["optional-dependencies"]["watch"]
+
+    assert any(item.lower().startswith("scenedetect") for item in dependencies)
+    assert any(item.lower().startswith("imagehash") for item in dependencies)
 
 
 def test_package_mineru_preserves_page_bbox_and_assets(tmp_path):
