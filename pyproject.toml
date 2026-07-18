@@ -17,8 +17,12 @@ dependencies = []
 oks-connector = "raw_bundle_adapter:main"
 
 [project.optional-dependencies]
-document = ["markitdown[docx]==0.1.6"]
-pdf = ["mineru==3.4.4"]
+document = ["markitdown[docx,pptx]==0.1.6"]
+pdf = [
+  "mineru[pipeline]==3.4.4",
+  # MinerU 3.4.4 pipeline imports six but does not declare it itself.
+  "six==1.17.0",
+]
 watch = [
   "faster-whisper==1.2.1",
   "rapidocr==3.9.1",

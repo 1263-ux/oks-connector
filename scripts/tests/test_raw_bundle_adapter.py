@@ -40,6 +40,32 @@ def test_watch_extra_declares_perception_dependencies():
     assert any(item.lower().startswith("imagehash") for item in dependencies)
 
 
+def test_document_extra_declares_docx_and_pptx_dependencies():
+    pyproject = MODULE_PATH.parents[1] / "pyproject.toml"
+    config = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    dependencies = config["project"]["optional-dependencies"]["document"]
+    requirements = (
+        MODULE_PATH.parents[1] / "scripts" / "raw_extract_requirements.txt"
+    ).read_text(encoding="utf-8")
+
+    assert any("markitdown[docx,pptx]" in item.lower() for item in dependencies)
+    assert "markitdown[docx,pptx]" in requirements.lower()
+
+
+def test_pdf_extra_declares_pipeline_backend_dependencies():
+    pyproject = MODULE_PATH.parents[1] / "pyproject.toml"
+    config = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    dependencies = config["project"]["optional-dependencies"]["pdf"]
+    requirements = (
+        MODULE_PATH.parents[1] / "scripts" / "mineru_extract_requirements.txt"
+    ).read_text(encoding="utf-8")
+
+    assert any("mineru[pipeline]" in item.lower() for item in dependencies)
+    assert any(item.lower().startswith("six==") for item in dependencies)
+    assert "mineru[pipeline]" in requirements.lower()
+    assert "six==" in requirements.lower()
+
+
 def test_package_mineru_preserves_page_bbox_and_assets(tmp_path):
     source = tmp_path / "source.pdf"
     source.write_bytes(b"fake-pdf")
@@ -121,6 +147,43 @@ def test_route_plan_selects_mature_extractors():
     url_plan = adapter.route_plan("https://www.bilibili.com/video/BV123")
     assert url_plan["extractor"] == "watch"
     assert url_plan["route"][0] == "platform_caption"
+
+
+def test_migrated_route_matrix_covers_declared_modalities_and_platforms():
+    cases = {
+        "clip.mp4": ("video", "watch"),
+        "clip.mkv": ("video", "watch"),
+        "voice.mp3": ("audio", "watch"),
+        "voice.flac": ("audio", "watch"),
+        "paper.pdf": ("document", "mineru"),
+        "slides.pptx": ("document", "markitdown"),
+        "notes.docx": ("document", "markitdown"),
+        "table.xlsx": ("document", "markitdown"),
+        "page.html": ("document", "markitdown"),
+        "plain.txt": ("document", "markitdown"),
+        "rows.csv": ("document", "markitdown"),
+        "scan.png": ("image", "rapidocr"),
+        "photo.jpg": ("image", "rapidocr"),
+        "photo.jpeg": ("image", "rapidocr"),
+        "screen.webp": ("image", "rapidocr"),
+        "scan.bmp": ("image", "rapidocr"),
+        "scan.tiff": ("image", "rapidocr"),
+    }
+    for source, expected in cases.items():
+        plan = adapter.route_plan(source)
+        assert (plan["source_type"], plan["extractor"]) == expected
+
+    platforms = {
+        "https://www.bilibili.com/video/BV123": "bilibili",
+        "https://www.douyin.com/video/123": "douyin",
+        "https://youtu.be/abc123": "youtube",
+    }
+    for source, platform in platforms.items():
+        plan = adapter.route_plan(source)
+        assert plan["source_type"] == "video"
+        assert plan["platform"] == platform
+        assert plan["extractor"] == "watch"
+        assert plan["route"][0] == "platform_caption"
 
 
 def test_package_markitdown_preserves_slides_media_and_unresolved_refs(tmp_path):

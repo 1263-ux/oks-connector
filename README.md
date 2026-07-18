@@ -46,6 +46,25 @@ oks-connector validate <bundle_dir>                 # check a bundle against v0.
 Output contract: `raw-multimodal/v0.1` — see `docs/raw-multimodal-standard.md`
 in the OKS repo.
 
+## Unified routing
+
+The `route` command preserves the routing matrix migrated from the original
+OKS multimodal prototype. It reports the mature extractor an Agent should call;
+it does not run a hidden all-in-one pipeline.
+
+| Input | Selected extractor | Evidence route |
+|---|---|---|
+| Local/platform video | Watch Skill / yt-dlp | captions → ASR → frames → RapidOCR |
+| Audio | Watch Skill / faster-whisper | transcript or timestamped ASR |
+| Image | RapidOCR | text + confidence + bbox + original image |
+| Digital/scanned/formula PDF | MinerU | Markdown + page/bbox + image assets |
+| PPTX/DOCX/XLSX/HTML/TXT/CSV | MarkItDown | Markdown + slide/document evidence + embedded media |
+
+Supported platform URL detection includes Bilibili, Douyin, and YouTube.
+Routing support is a capability declaration, not a claim that every real input
+will extract successfully. Generated bundles keep `partial` or `failed` status
+and warnings whenever an extractor returns incomplete or unreliable evidence.
+
 ## Wiring into the knowledge repo
 
 Point `settings/handlers.json` `command_argv` at the installed entry point
