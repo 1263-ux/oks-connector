@@ -13,6 +13,6 @@
     {"kind": "evidence", "path": "evidence.jsonl", "schema": "raw-multimodal/v0.2"}
   ],
   "license": "See installed Trafilatura package and parser licenses",
-  "limitations": ["Dynamic or authenticated pages may require a user-authorized browser capture", "Remote images are not guaranteed to be localized"],
+  "limitations": ["Dynamic or authenticated pages require the separate web.browser-snapshot capability", "Remote images are not guaranteed to be localized"],
   "network_policy": "public_http"
 }

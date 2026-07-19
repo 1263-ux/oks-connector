@@ -158,6 +158,17 @@ def build_parser() -> argparse.ArgumentParser:
     probe.add_argument("--max-bytes", type=int, default=64 * 1024)
     probe.add_argument("--max-redirects", type=int, default=5)
 
+    fetch = subparsers.add_parser(
+        "fetch",
+        help="Safely download one public HTTP(S) source snapshot and emit a Fetch Receipt.",
+    )
+    fetch.add_argument("source")
+    fetch.add_argument("--output", type=Path, required=True)
+    fetch.add_argument("--timeout", type=float, default=30.0)
+    fetch.add_argument("--max-bytes", type=int, default=64 * 1024 * 1024)
+    fetch.add_argument("--max-redirects", type=int, default=5)
+    fetch.add_argument("--overwrite", action="store_true")
+
     validate = subparsers.add_parser(
         "validate", help="Validate an existing Raw bundle without modifying it."
     )
@@ -550,6 +561,136 @@ def probe_url(
         else:
             code, retryable = "NETWORK_FAILED", True
         return _error_receipt(source, normalized, code, str(reason), retryable=retryable, started_at=started_at)
+
+
+def fetch_url(
+    source: str,
+    output: Path,
+    *,
+    timeout: float = 30.0,
+    max_bytes: int = 64 * 1024 * 1024,
+    max_redirects: int = 5,
+    overwrite: bool = False,
+    opener: Any | None = None,
+    resolved_addresses: list[str] | None = None,
+) -> dict[str, Any]:
+    """Download one immutable public source snapshot with bounded resource use."""
+    started_at = datetime.now(timezone.utc).isoformat()
+    normalized: str | None = None
+    redirect_handler = SafeProbeRedirectHandler(max_redirects)
+    target = output.expanduser().resolve()
+    temporary: Path | None = None
+    try:
+        if timeout <= 0 or max_bytes <= 0 or max_redirects < 0:
+            raise ProbeError("INVALID_ARGUMENT", "fetch limits must be positive")
+        normalized = normalize_public_http_url(source)
+        addresses = resolved_addresses or assert_public_network_target(normalized)
+        if target.exists() and not overwrite:
+            raise ProbeError("OUTPUT_EXISTS", f"output already exists: {target}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        client = opener or build_opener(redirect_handler)
+        request = Request(
+            normalized,
+            headers={
+                "User-Agent": f"oks-connector/{PLUGIN_VERSION} (+single-url-snapshot)",
+                "Accept": "application/pdf,image/*,audio/*,video/*,application/octet-stream,*/*;q=0.1",
+            },
+            method="GET",
+        )
+        with client.open(request, timeout=timeout) as response:
+            status = int(getattr(response, "status", response.getcode()))
+            final_url = normalize_public_http_url(response.geturl())
+            if not redirect_handler.redirects and final_url != normalized:
+                assert_public_network_target(final_url)
+            content_type = (_header_value(response.headers, "Content-Type") or "").split(";", 1)[0].strip().lower()
+            content_length_text = _header_value(response.headers, "Content-Length")
+            content_length = int(content_length_text) if content_length_text and content_length_text.isdigit() else None
+            if content_length is not None and content_length > max_bytes:
+                raise ProbeError(
+                    "RESPONSE_TOO_LARGE",
+                    f"declared response size {content_length} exceeds limit {max_bytes}",
+                )
+            handle, temporary_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
+            temporary = Path(temporary_name)
+            digest = hashlib.sha256()
+            sample = bytearray()
+            received = 0
+            with os.fdopen(handle, "wb") as stream:
+                while True:
+                    chunk = response.read(min(1024 * 1024, max_bytes - received + 1))
+                    if not chunk:
+                        break
+                    received += len(chunk)
+                    if received > max_bytes:
+                        raise ProbeError(
+                            "RESPONSE_TOO_LARGE",
+                            f"response exceeded download limit {max_bytes}",
+                        )
+                    if len(sample) < 64 * 1024:
+                        sample.extend(chunk[: 64 * 1024 - len(sample)])
+                    digest.update(chunk)
+                    stream.write(chunk)
+                stream.flush()
+                os.fsync(stream.fileno())
+        if content_type in {"text/html", "application/xhtml+xml"}:
+            if _looks_like_challenge(bytes(sample), final_url):
+                raise ProbeError("CHALLENGE_REQUIRED", "challenge or CAPTCHA detected; automatic bypass is not attempted")
+            raise ProbeError("UNSUPPORTED_MIME", "HTML snapshots must use the web or browser acquisition route")
+        os.replace(temporary, target)
+        temporary = None
+        return {
+            "schema_version": FETCH_RECEIPT_VERSION,
+            "status": "ok",
+            "source_url": source,
+            "normalized_url": normalized,
+            "final_url": final_url,
+            "started_at": started_at,
+            "finished_at": datetime.now(timezone.utc).isoformat(),
+            "fetch_mode": "http_snapshot",
+            "http_status": status,
+            "content_type": content_type or None,
+            "content_length": content_length,
+            "downloaded_bytes": received,
+            "content_sha256": digest.hexdigest(),
+            "output": str(target),
+            "resolved_addresses": addresses,
+            "redirects": redirect_handler.redirects,
+            "route_plan": route_plan(final_url),
+            "error": None,
+            "next_action": "route_local_snapshot",
+        }
+    except ProbeError as exc:
+        receipt = _error_receipt(
+            source,
+            normalized,
+            exc.code,
+            str(exc),
+            retryable=exc.retryable,
+            started_at=started_at,
+            redirects=redirect_handler.redirects,
+        )
+        receipt["fetch_mode"] = "http_snapshot"
+        if exc.code == "CHALLENGE_REQUIRED":
+            receipt["status"] = "needs_user_action"
+            receipt["next_action"] = "visible_browser_or_manual_snapshot"
+        return receipt
+    except (HTTPError, URLError, socket.timeout, TimeoutError, ssl.SSLError) as exc:
+        retryable = isinstance(exc, (URLError, socket.timeout, TimeoutError))
+        receipt = _error_receipt(
+            source,
+            normalized,
+            "NETWORK_FAILED" if retryable else "HTTP_ERROR",
+            str(exc),
+            retryable=retryable,
+            started_at=started_at,
+            redirects=redirect_handler.redirects,
+            http_status=getattr(exc, "code", None),
+        )
+        receipt["fetch_mode"] = "http_snapshot"
+        return receipt
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def platform_for(source: str) -> str:
@@ -2856,6 +2997,17 @@ def main() -> int:
                 timeout=args.timeout,
                 max_bytes=args.max_bytes,
                 max_redirects=args.max_redirects,
+            )
+            emit_json(receipt, indent=2)
+            return 0 if receipt["status"] in {"ok", "needs_user_action"} else 2
+        if args.command == "fetch":
+            receipt = fetch_url(
+                args.source,
+                args.output,
+                timeout=args.timeout,
+                max_bytes=args.max_bytes,
+                max_redirects=args.max_redirects,
+                overwrite=args.overwrite,
             )
             emit_json(receipt, indent=2)
             return 0 if receipt["status"] in {"ok", "needs_user_action"} else 2

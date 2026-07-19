@@ -126,6 +126,49 @@ def test_probe_challenge_stops_for_user_action():
     assert receipt["next_action"] == "visible_browser_or_manual_snapshot"
 
 
+def test_fetch_public_binary_is_atomic_and_hashed(tmp_path):
+    body = b"%PDF-1.7\npublic fixture\n"
+    opener = FakeProbeOpener(
+        FakeProbeResponse(
+            body,
+            url="https://example.com/paper.pdf",
+            content_type="application/pdf",
+        )
+    )
+    output = tmp_path / "paper.pdf"
+
+    receipt = adapter.fetch_url(
+        "https://example.com/paper.pdf",
+        output,
+        opener=opener,
+        resolved_addresses=["93.184.216.34"],
+    )
+
+    assert receipt["status"] == "ok"
+    assert receipt["fetch_mode"] == "http_snapshot"
+    assert receipt["content_sha256"] == adapter.sha256_file(output)
+    assert receipt["downloaded_bytes"] == len(body)
+    assert output.read_bytes() == body
+
+
+def test_fetch_rejects_oversize_without_leaving_partial_file(tmp_path):
+    body = b"x" * 20
+    output = tmp_path / "too-large.bin"
+    receipt = adapter.fetch_url(
+        "https://example.com/too-large.bin",
+        output,
+        max_bytes=10,
+        opener=FakeProbeOpener(
+            FakeProbeResponse(body, content_type="application/octet-stream")
+        ),
+        resolved_addresses=["93.184.216.34"],
+    )
+
+    assert receipt["status"] == "failed_final"
+    assert receipt["error"]["code"] == "RESPONSE_TOO_LARGE"
+    assert not output.exists()
+
+
 def test_emit_json_writes_unicode_as_utf8_bytes(monkeypatch):
     class BinaryStdout:
         def __init__(self):

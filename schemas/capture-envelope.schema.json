@@ -26,6 +26,17 @@
     "submitted_by": {"type": ["string", "null"]},
     "user_note": {"type": ["string", "null"]},
     "content": {"type": ["string", "null"]},
+    "source_snapshot": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["final_url", "content_type", "size", "sha256"],
+      "properties": {
+        "final_url": {"type": "string", "minLength": 1},
+        "content_type": {"type": ["string", "null"]},
+        "size": {"type": "integer", "minimum": 0},
+        "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+      }
+    },
     "content_hash": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
     "hash_algorithm": {"const": "sha256-canonical-json-v1"},
     "source_record": {

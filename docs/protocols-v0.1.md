@@ -10,12 +10,13 @@
 
 `content_hash` 是规范化 Capture 内容的 SHA-256，而不是 URL 哈希：
 
-1. 将 `source_type`、`source_uri`、`content`、`user_note`、`attachments` 组成对象；
+1. 将 `source_type`、`source_uri`、`content`、`user_note`、`attachments`、可选 `source_snapshot` 组成对象；
 2. 附件项至少纳入 `source_token/name/size/mime_type/sha256`；
 3. 对键排序、UTF-8、无多余空白的 JSON 求 SHA-256；
-4. 不纳入 `capture_id/captured_at/submitted_by/capture_adapter` 等运行元数据。
+4. 公网文件或浏览器页面取得快照后，`source_snapshot` 纳入最终 URL、MIME、大小和原件 SHA-256，再重新计算最终 Capture hash；
+5. 不纳入 `capture_id/captured_at/submitted_by/capture_adapter` 等运行元数据。
 
-因此，同一条飞书记录只要正文、备注或附件列表/附件内容发生变化，就会产生新的 `content_hash`。URL 相同不能视为同一 Capture。
+因此，同一条飞书记录只要正文、备注、附件列表/附件内容或同 URL 的实际快照内容发生变化，就会产生新的 `content_hash`。URL 相同不能视为同一 Capture。
 
 ### B. Capability Manifest
 
@@ -56,7 +57,9 @@ processing-runs.jsonl
 
 ## 配套协议：Fetch Receipt
 
-`schemas/fetch-receipt.schema.json` 记录链接实际如何访问、重定向、HTTP/Challenge/登录失败及建议下一步。探测成功不等于 Raw 成功。
+`schemas/fetch-receipt.schema.json` 记录链接实际如何访问、重定向、HTTP/Challenge/登录失败及建议下一步。`http_probe` 只分类和取样；`http_snapshot` 受大小、超时、重定向和公网地址限制并记录下载 SHA-256。探测成功不等于 Raw 成功。
+
+公开页面若返回 `JS_RENDER_REQUIRED`，HTTP 路线必须先停止且不得生成 Raw；随后由 `web.browser-snapshot` 保存渲染后 HTML、整页截图和资源清单，再作为新的 Processing Run 继续处理。
 
 ## 真实性规则
 

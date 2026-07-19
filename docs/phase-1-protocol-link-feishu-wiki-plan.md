@@ -1,6 +1,6 @@
 # 第一阶段：协议、链接采集、飞书闭环与 Wiki 实践计划
 
-> 状态：执行中；协议基线与 Feishu→Web Raw 双路径已完成，扩展样本与 Wiki 实践待继续
+> 状态：执行中；协议基线、公开 HTTP、直接 PDF、JS 浏览器回退与 Feishu Raw 闭环已完成，平台样本与 Wiki 实践待继续
 > 创建日期：2026-07-19  
 > 优先级：当前最高  
 > 范围：先跑通真实信息入口到可追溯 Raw、召回和实验性 Wiki 的完整闭环；视觉大模型与 ColPali 延后。
@@ -11,8 +11,10 @@
 - 公开 Anthropic 文章完成 `Base -> Capture Envelope -> Fetch Receipt -> Processing Run -> Raw Bundle v0.2 -> Base 回写`，文本 68 条 evidence，质量为 `partial`。
 - 微信 Challenge 样本回写 `需授权 / CHALLENGE_REQUIRED`，没有 Raw 路径和输出 Dataset，验证了诚实失败。
 - 单 TXT 附件已完成下载、真实 SHA-256、MarkItDown、Raw v0.2 与 Base 回写；单 PDF 附件已完成 MinerU 路由，固定标记和表格值保留，产生 5 条 evidence。
-- connector 30 项测试、Studio 42 项测试通过；变更已推送到各自 fork 远端。
-- 尚未完成：附件下载、JS 浏览器回退、直接 PDF、平台视频、重复/更新真实样本、召回与 Wiki 沙盒。
+- W3C 官方 33 页 PDF 直链完成受限下载、内容 SHA-256、MinerU、942 条 evidence、Raw v0.2 与 Base 回写；首次 TLS 瞬时失败诚实记录，显式重试后成功。
+- 公开 JavaScript 页面先回写 `JS_RENDER_REQUIRED` 且不生成 Raw，再由受控浏览器保存渲染 HTML、整页截图和 10 项资源清单，最终生成 2 条 evidence 的 Raw v0.2。
+- connector 32 项测试、Studio 48 项测试通过；本检查点的新变更待提交并推送。
+- 尚未完成：平台视频、404/失效链接、重复/更新真实样本、并发 lease、召回与 Wiki 沙盒。
 
 ## 1. 当前判断
 
@@ -94,9 +96,9 @@
 
 ### 4.1 输入分类
 
-- [ ] 普通公开静态网页；
-- [ ] JavaScript 渲染网页；
-- [ ] 直接文件链接：PDF、图片、Office、音视频；
+- [x] 普通公开静态网页；
+- [x] JavaScript 渲染网页；
+- [x] 直接文件链接：PDF；图片、Office、音视频直链仍待真实样本；
 - [ ] 平台链接：Bilibili、抖音、YouTube 等；
 - [ ] 登录后可见网页；
 - [ ] 分享 token 链接；
@@ -210,8 +212,8 @@ needs_user_auth | needs_user_action | partial | failed_retryable | failed_final
 - [x] 完成单次轮询 Worker，验证公开成功与 Challenge 诚实失败；尚未启动常驻服务。
 - [ ] 轮询稳定后，再选择飞书长连接或 `drive.file.bitable_record_changed_v1` 记录变更事件。
 - [ ] 事件只触发“重新读取记录”，不能把事件 payload 当完整事实来源。
-- [ ] 附件必须走专用下载能力，下载后计算 hash。
-- [ ] 回写时只更新 Worker 管理字段，不覆盖用户输入。
+- [x] 附件必须走专用下载能力，下载后计算 hash。
+- [x] 回写时只更新 Worker 管理字段，不覆盖用户输入。
 - [ ] 写入冲突时串行化同一记录，保存重试原因。
 
 ### 5.4 第一组端到端样本
@@ -219,8 +221,8 @@ needs_user_auth | needs_user_action | partial | failed_retryable | failed_final
 至少逐条跑通：
 
 1. [x] 公开静态文章链接；
-2. [ ] JavaScript 渲染文章；
-3. [ ] 直接 PDF 链接；已完成 PDF 附件路径，HTTP 直接文件下载仍待执行。
+2. [x] JavaScript 渲染页面；完成 HTTP 停止、受控浏览器快照、截图证据、Raw v0.2 与 Base 回写。
+3. [x] 直接 PDF 链接；完成受限 HTTP 下载、原件 hash、MinerU、Raw v0.2 与 Base 回写。
 4. [ ] Bilibili/YouTube 等平台链接；
 5. [ ] 需要当前用户登录的页面；
 6. [x] 明确出现挑战页或频控的链接；
@@ -271,53 +273,53 @@ needs_user_auth | needs_user_action | partial | failed_retryable | failed_final
 
 ### Step 0：恢复飞书工具链
 
-- [ ] 定位或安装受控版本的 `lark-cli`；
-- [ ] 固定绝对路径、版本和配置位置；
-- [ ] 验证当前用户身份能读取测试 Base；
-- [ ] 输出权限/scope 清单，缺什么再请用户扫码授权。
+- [x] 定位或安装受控版本的 `lark-cli`；
+- [x] 固定绝对路径、版本和配置位置；
+- [x] 验证当前用户身份能读取测试 Base；
+- [x] 输出权限/scope 清单，缺什么再请用户扫码授权。
 
 验收：新终端中不依赖临时 PATH 也能读取 Base 元数据。
 
 ### Step 1：冻结协议草案
 
-- [ ] 为 Capture Envelope、Fetch Receipt、Processing Run、Raw Bundle v0.2 写 schema 和示例；
-- [ ] 用静态网页、PDF、登录页失败三个样例验证协议是否够用；
-- [ ] 只改协议和 validator，不先改全部解析器。
+- [x] 为 Capture Envelope、Fetch Receipt、Processing Run、Raw Bundle v0.2 写 schema 和示例；
+- [x] 用静态网页、PDF、登录/挑战页失败三个样例验证协议是否够用；
+- [x] 只改协议和 validator，不先改全部解析器。
 
 验收：成功、需人工、明确失败三条路径都能表达。
 
 ### Step 2：读取并最小化调整测试 Base
 
-- [ ] 读取真实 Base/table/field ID；
-- [ ] 与本文件字段表做差异；
-- [ ] 只新增闭环必需字段；
+- [x] 读取真实 Base/table/field ID；
+- [x] 与本文件字段表做差异；
+- [x] 只新增闭环必需字段；
 - [ ] 建立“待处理、处理中、需人工、已完成、失败”视图。
 
 验收：用户能在一个 Base 中看到全过程，不依赖终端日志。
 
 ### Step 3：只做链接探测器
 
-- [ ] 输入 URL，输出分类、重定向、状态、MIME、大小预算和下一步建议；
-- [ ] 暂不解析正文；
+- [x] 输入 URL，输出分类、重定向、状态、MIME、大小预算和下一步建议；
+- [x] 探测器本身不解析正文；
 - [ ] 覆盖 15-20 个真实链接和全部标准错误码。
 
 验收：面对链接时先知道“怎么访问/为何不能访问”，而不是盲目换工具重试。
 
 ### Step 4：轮询 Worker 与幂等
 
-- [ ] 领取一条 Base 记录；
-- [ ] 写入 run_id 和 lease；
-- [ ] 生成 Capture Envelope；
-- [ ] 调用链接探测器；
-- [ ] 回写状态；
+- [x] 领取一条 Base 记录；
+- [ ] 写入 run_id 和带过期时间的原子 lease；当前只有 run_id 和单 Worker 领取。
+- [x] 生成 Capture Envelope；
+- [x] 调用链接探测器；
+- [x] 回写状态；
 - [ ] 重复轮询不重复处理。
 
 验收：相同记录重复扫描不会产生多个无关 Run。
 
 ### Step 5：接入公开 HTTP、文件和平台链接
 
-- [ ] 公开 HTML 快照；
-- [ ] 直接文件下载；
+- [x] 公开 HTML 快照；
+- [x] 直接文件下载；已验收 PDF，其他 MIME 仍待样本。
 - [ ] yt-dlp/Watch Skill 平台路线；
 - [ ] 失败按标准错误码回写。
 
@@ -325,19 +327,19 @@ needs_user_auth | needs_user_action | partial | failed_retryable | failed_final
 
 ### Step 6：浏览器与人工动作路线
 
-- [ ] Playwright 公开 JS 页面；
+- [x] 受控浏览器公开 JS 页面；
 - [ ] 可见浏览器登录/扫码；
 - [ ] 每站点隔离认证状态；
-- [ ] CAPTCHA/Challenge 转人工，不自动绕过；
-- [ ] 支持用户上传手动快照继续处理。
+- [x] CAPTCHA/Challenge 转人工，不自动绕过；
+- [x] 支持受控浏览器快照继续处理；用户上传的通用手动快照入口仍待验收。
 
 验收：登录页和挑战页不会被误报为“正文为空”。
 
 ### Step 7：接入现有 oks-connector
 
-- [ ] Source Snapshot 路由到现有 image/markitdown/mineru/watch；
-- [ ] 产生并验证 Raw Bundle；
-- [ ] 回写 evidence 数量、quality 状态和 Bundle 位置；
+- [x] Source Snapshot 路由到现有 markitdown/mineru；image/watch 真实样本仍待验收。
+- [x] 产生并验证 Raw Bundle；
+- [x] 回写 quality 状态和 Bundle 位置；evidence 数量暂在 Run/Bundle 中，Base 独立字段待决定。
 - [ ] 跑现有真实样本回归，确保不重新开发解析器。
 
 验收：飞书提交能真实得到可验证 Raw。
