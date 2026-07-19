@@ -170,6 +170,7 @@ def build_parser() -> argparse.ArgumentParser:
     finalize_v2.add_argument("bundle", type=Path)
     finalize_v2.add_argument("--capture-envelope", type=Path, required=True)
     finalize_v2.add_argument("--processing-run", type=Path, required=True)
+    finalize_v2.add_argument("--source", type=Path)
 
     validate_v2 = subparsers.add_parser(
         "validate-v2", help="Validate Raw Bundle v0.2 structure and provenance invariants."
@@ -2596,12 +2597,14 @@ def _atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
-def _source_snapshot(bundle: Path, metadata: dict[str, Any]) -> Path:
-    candidates = [bundle / "assets" / "page.html"]
+def _source_snapshot(bundle: Path, metadata: dict[str, Any], explicit_source: Path | None = None) -> Path:
+    candidates = [explicit_source.expanduser() if explicit_source else None, bundle / "assets" / "page.html"]
     source = metadata.get("source")
-    if isinstance(source, dict) and source.get("path"):
-        candidates.append(Path(str(source["path"])).expanduser())
-    candidate = next((path.resolve() for path in candidates if path.is_file()), None)
+    if isinstance(source, dict):
+        for key in ("local_path", "path"):
+            if source.get(key):
+                candidates.append(Path(str(source[key])).expanduser())
+    candidate = next((path.resolve() for path in candidates if path is not None and path.is_file()), None)
     if candidate is None:
         raise ValueError("v0.2 requires a primary source snapshot; none was found")
     source_dir = bundle / "source"
@@ -2617,6 +2620,7 @@ def finalize_bundle_v2(
     bundle: Path,
     capture_envelope_path: Path,
     processing_run_path: Path,
+    source_path: Path | None = None,
 ) -> dict[str, Any]:
     bundle = bundle.expanduser().resolve()
     legacy = validate_bundle(bundle)
@@ -2635,7 +2639,7 @@ def finalize_bundle_v2(
 
     metadata = _read_json_object(bundle / "metadata.json")
     quality = _read_json_object(bundle / "quality-report.json")
-    primary = _source_snapshot(bundle, metadata)
+    primary = _source_snapshot(bundle, metadata, source_path)
     (bundle / "assets").mkdir(exist_ok=True)
     (bundle / "derived").mkdir(exist_ok=True)
     run_journal = bundle / "processing-runs.jsonl"
@@ -2864,6 +2868,7 @@ def main() -> int:
                 args.bundle,
                 args.capture_envelope,
                 args.processing_run,
+                args.source,
             )
             emit_json(report, indent=2)
             return 0

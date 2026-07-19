@@ -10,6 +10,7 @@
 - 当前账号自有 Base `Open Knowledge Studio Raw Pipeline Test` 已创建，18 个字段回读通过；旧共享 Base 不再作为测试写入目标。
 - 公开 Anthropic 文章完成 `Base -> Capture Envelope -> Fetch Receipt -> Processing Run -> Raw Bundle v0.2 -> Base 回写`，文本 68 条 evidence，质量为 `partial`。
 - 微信 Challenge 样本回写 `需授权 / CHALLENGE_REQUIRED`，没有 Raw 路径和输出 Dataset，验证了诚实失败。
+- 单 TXT 附件已完成下载、真实 SHA-256、MarkItDown、Raw v0.2 与 Base 回写；单 PDF 附件已完成 MinerU 路由，固定标记和表格值保留，产生 5 条 evidence。
 - connector 30 项测试、Studio 42 项测试通过；变更已推送到各自 fork 远端。
 - 尚未完成：附件下载、JS 浏览器回退、直接 PDF、平台视频、重复/更新真实样本、召回与 Wiki 沙盒。
 
@@ -219,12 +220,12 @@ needs_user_auth | needs_user_action | partial | failed_retryable | failed_final
 
 1. [x] 公开静态文章链接；
 2. [ ] JavaScript 渲染文章；
-3. [ ] 直接 PDF 链接；
+3. [ ] 直接 PDF 链接；已完成 PDF 附件路径，HTTP 直接文件下载仍待执行。
 4. [ ] Bilibili/YouTube 等平台链接；
 5. [ ] 需要当前用户登录的页面；
 6. [x] 明确出现挑战页或频控的链接；
 7. [ ] 404/过期/错误链接；
-8. [ ] 只有附件、没有链接；
+8. [x] 只有附件、没有链接；已完成 TXT/MarkItDown 与 PDF/MinerU 两条路径。
 9. [ ] 重复提交相同链接；
 10. [ ] 同一 URL 内容更新后重新提交。
 

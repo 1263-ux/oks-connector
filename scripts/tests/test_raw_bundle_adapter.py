@@ -838,7 +838,7 @@ def test_finalize_v2_preserves_legacy_content_and_adds_provenance(monkeypatch, t
     run_path.write_text(json.dumps(run), encoding="utf-8")
     monkeypatch.setattr(adapter, "validate_bundle", lambda _: {"valid": True, "errors": []})
 
-    report = adapter.finalize_bundle_v2(bundle, capture_path, run_path)
+    report = adapter.finalize_bundle_v2(bundle, capture_path, run_path, bundle / "assets" / "page.html")
 
     assert report["valid"] is True
     assert report["schema_version"] == adapter.RAW_V2_VERSION
