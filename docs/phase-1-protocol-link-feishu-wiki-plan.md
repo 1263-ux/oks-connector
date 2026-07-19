@@ -1,9 +1,17 @@
 # 第一阶段：协议、链接采集、飞书闭环与 Wiki 实践计划
 
-> 状态：待执行  
+> 状态：执行中；协议基线与 Feishu→Web Raw 双路径已完成，扩展样本与 Wiki 实践待继续  
 > 创建日期：2026-07-19  
 > 优先级：当前最高  
 > 范围：先跑通真实信息入口到可追溯 Raw、召回和实验性 Wiki 的完整闭环；视觉大模型与 ColPali 延后。
+
+### 2026-07-19 检查点
+
+- 当前账号自有 Base `Open Knowledge Studio Raw Pipeline Test` 已创建，18 个字段回读通过；旧共享 Base 不再作为测试写入目标。
+- 公开 Anthropic 文章完成 `Base -> Capture Envelope -> Fetch Receipt -> Processing Run -> Raw Bundle v0.2 -> Base 回写`，文本 68 条 evidence，质量为 `partial`。
+- 微信 Challenge 样本回写 `需授权 / CHALLENGE_REQUIRED`，没有 Raw 路径和输出 Dataset，验证了诚实失败。
+- connector 30 项测试、Studio 42 项测试通过；变更已推送到各自 fork 远端。
+- 尚未完成：附件下载、JS 浏览器回退、直接 PDF、平台视频、重复/更新真实样本、召回与 Wiki 沙盒。
 
 ## 1. 当前判断
 
@@ -55,31 +63,31 @@
 
 ### 3.1 Capture Envelope
 
-- [ ] 固定 `capture_id`、来源类型、原始 URL、提交人、提交时间、用户备注和附件。
-- [ ] 保存规范化 URL 与原始 URL，不能丢失用户提交内容。
-- [ ] 附件使用稳定 token/ID、文件名、MIME、大小和 SHA-256。
-- [ ] 登录 Cookie、飞书 token、浏览器 storage state 不得进入 Envelope 或 Raw Bundle。
-- [ ] 同一 Base 记录更新附件或 URL 后产生新内容版本，而不是覆盖旧 Run。
+- [x] 固定 `capture_id`、来源类型、原始 URL、提交人、提交时间、用户备注和附件。
+- [x] 保存来源 URI 与原始用户内容，不能用规范化 URL 覆盖入口事实。
+- [x] 附件描述使用稳定 token/ID、文件名、MIME、大小和可选 SHA-256，并参与 Capture 内容哈希。
+- [x] 登录 Cookie、飞书 token、浏览器 storage state 不得进入 Envelope 或 Raw Bundle。
+- [x] 同一 Base 记录更新附件、正文或 URL 后产生新 `content_hash`；真实附件更新 E2E 仍待执行。
 
 ### 3.2 Fetch Receipt
 
-- [ ] 固定请求方式、开始/结束时间、最终 URL、重定向链、HTTP 状态和 Content-Type。
-- [ ] 记录实际采集模式：`http`、`platform_extractor`、`browser_public`、`browser_authenticated`、`manual_snapshot`。
-- [ ] 保存 robots 检查结果、认证状态、挑战页检测和响应大小。
-- [ ] 成功时指向不可变 Source Snapshot；失败时保存标准错误码。
+- [x] 固定请求方式、开始/结束时间、最终 URL、重定向链、HTTP 状态和 Content-Type。
+- [x] 固定采集模式枚举：`http`、`platform_extractor`、`browser_public`、`browser_authenticated`、`manual_snapshot`。
+- [x] 保存 robots 检查状态、认证/挑战页检测和响应样本大小；单链接 probe v0.1 明确记录 robots 未检查，不冒充 crawl 授权。
+- [x] 成功时保存 Source Snapshot；失败时保存标准错误码。
 
 ### 3.3 Processing Run
 
-- [ ] 固定 `run_id`、父 Run、recipe、解析器版本、逐阶段状态和错误。
-- [ ] Studio 决定重试；采集器和解析器只返回明确结果。
-- [ ] Base 事件可能重复送达，Worker 必须使用 event ID、record ID 和内容 hash 幂等去重。
-- [ ] Worker 使用 lease/claim，避免两个进程同时处理同一记录。
+- [x] 固定 `run_id`、父 Run、recipe、Job/解析器版本、输入输出 Dataset、逐模态状态和错误。
+- [x] Studio 决定重试；采集器和解析器只返回明确结果。
+- [x] Base 轮询使用 record ID 与 Capture 内容 hash 形成稳定版本；事件 ID 去重待事件接入时补充。
+- [ ] Worker 增加带过期时间的原子 lease/claim，避免两个进程同时处理同一记录。
 
 ### 3.4 Raw Bundle v0.2
 
-- [ ] 原件/快照、内容、证据、资产、质量报告和 processing run 全部可追溯。
-- [ ] Bundle validator 在回写 `raw_ready` 前必须通过。
-- [ ] `partial` 与 `failed` 保留为正式状态，不能被 UI 隐藏成成功。
+- [x] 原件/快照、内容、证据、资产、质量报告和 processing run 全部进入稳定清单与简化 PROV。
+- [x] Bundle v0.2 validator 在回写 `Raw就绪` 前必须通过。
+- [x] `partial` 与 `failed` 保留为正式状态，不能被 UI 隐藏成成功。
 
 ## 4. 链接分类与访问阶梯
 
@@ -196,9 +204,9 @@ needs_user_auth | needs_user_action | partial | failed_retryable | failed_final
 
 ### 5.3 Worker 实现顺序
 
-- [ ] 先恢复并固定 `lark-cli` 可执行文件路径、版本、登录身份和 scopes。当前终端 PATH 找不到 `lark-cli`，不能把某次临时环境当成可复现依赖。
-- [ ] 使用用户身份读取当前 Base 本体、block 列表、真实数据表和字段；所有 ID 以返回结果为准，不根据 URL 参数猜测。
-- [ ] 先做轮询 Worker，验证状态机和幂等；不要一开始就把问题叠加到 Webhook/公网回调。
+- [x] 恢复并固定 `lark-cli` 原生可执行文件路径、版本、登录身份和最小 scopes。
+- [x] 使用用户身份创建并回读当前账号自有 Base、数据表和字段；所有 ID 以返回结果为准。
+- [x] 完成单次轮询 Worker，验证公开成功与 Challenge 诚实失败；尚未启动常驻服务。
 - [ ] 轮询稳定后，再选择飞书长连接或 `drive.file.bitable_record_changed_v1` 记录变更事件。
 - [ ] 事件只触发“重新读取记录”，不能把事件 payload 当完整事实来源。
 - [ ] 附件必须走专用下载能力，下载后计算 hash。
@@ -209,12 +217,12 @@ needs_user_auth | needs_user_action | partial | failed_retryable | failed_final
 
 至少逐条跑通：
 
-1. [ ] 公开静态文章链接；
+1. [x] 公开静态文章链接；
 2. [ ] JavaScript 渲染文章；
 3. [ ] 直接 PDF 链接；
 4. [ ] Bilibili/YouTube 等平台链接；
 5. [ ] 需要当前用户登录的页面；
-6. [ ] 明确出现挑战页或频控的链接；
+6. [x] 明确出现挑战页或频控的链接；
 7. [ ] 404/过期/错误链接；
 8. [ ] 只有附件、没有链接；
 9. [ ] 重复提交相同链接；
@@ -384,4 +392,3 @@ needs_user_auth | needs_user_action | partial | failed_retryable | failed_final
 - 飞书订阅云文档事件：<https://open.feishu.cn/document/server-docs/docs/drive-v1/event/subscribe?lang=zh-CN>
 - 飞书多维表格记录变更事件：<https://open.feishu.cn/document/ukTMukTMukTM/uYDNxYjL2QTM24iN0EjN/event-list>
 - 飞书长连接事件接收：<https://open.feishu.cn/document/server-docs/event-subscription-guide/event-subscription-configure-/request-url-configuration-case>
-
