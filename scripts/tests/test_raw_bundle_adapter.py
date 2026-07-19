@@ -893,4 +893,40 @@ def test_finalize_v2_preserves_legacy_content_and_adds_provenance(monkeypatch, t
         "wasGeneratedBy",
         "wasDerivedFrom",
     }
+    assert manifest["sources"][0]["snapshot_kind"] == "content"
+    assert manifest["sources"][0]["content_hash_status"] == "verified"
     assert (bundle / "source" / "primary.html").is_file()
+
+
+def test_finalize_v2_marks_platform_reference_without_claiming_media_hash(monkeypatch, tmp_path):
+    bundle = tmp_path / "bundle"
+    (bundle / "assets").mkdir(parents=True)
+    (bundle / "content.md").write_text("# Platform evidence\n", encoding="utf-8")
+    (bundle / "evidence.jsonl").write_text('{"kind":"video_frame","method":"watch","locator":{}}\n', encoding="utf-8")
+    (bundle / "metadata.json").write_text(json.dumps({"schema_version": adapter.SCHEMA_VERSION, "source": {}, "processing_status": "partial"}), encoding="utf-8")
+    (bundle / "quality-report.json").write_text(json.dumps({"warnings": [], "evidence_count": 1, "coverage_status": "passed", "coverage_checks": {"evidence": {"expected": 1, "observed": 1, "status": "passed"}}}), encoding="utf-8")
+    reference = tmp_path / "platform-source.json"
+    reference.write_text(json.dumps({"source_url": "https://example.com/video", "original_media_retained": False}), encoding="utf-8")
+    capture = {
+        "schema_version": "oks-capture-envelope/v0.2",
+        "capture_id": "capture-platform",
+        "content_hash": "b" * 64,
+        "source_snapshot": {"kind": "reference", "content_hash_status": "unavailable"},
+    }
+    run = {
+        "schema_version": "oks-processing-run/v0.2", "run_id": "run-platform", "capture_id": "capture-platform",
+        "recipe_version": "platform-v0.1", "status": "partial", "started_at": "2026-07-19T00:00:00+00:00",
+        "finished_at": "2026-07-19T00:01:00+00:00", "job": {"name": "watch", "version": "1.0", "capability": "video.watch"},
+    }
+    capture_path = tmp_path / "capture.json"
+    run_path = tmp_path / "run.json"
+    capture_path.write_text(json.dumps(capture), encoding="utf-8")
+    run_path.write_text(json.dumps(run), encoding="utf-8")
+    monkeypatch.setattr(adapter, "validate_bundle", lambda _: {"valid": True, "errors": []})
+
+    report = adapter.finalize_bundle_v2(bundle, capture_path, run_path, reference)
+
+    assert report["valid"] is True
+    manifest = json.loads((bundle / "bundle.json").read_text(encoding="utf-8"))
+    assert manifest["sources"][0]["snapshot_kind"] == "reference"
+    assert manifest["sources"][0]["content_hash_status"] == "unavailable"

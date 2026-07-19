@@ -1,20 +1,23 @@
 # 第一阶段：协议、链接采集、飞书闭环与 Wiki 实践计划
 
-> 状态：执行中；协议基线、公开 HTTP、直接 PDF、JS 浏览器回退与 Feishu Raw 闭环已完成，平台样本与 Wiki 实践待继续
+> 状态：执行中；协议基线、公开 HTTP、直接 PDF、JS 浏览器回退、Feishu Raw 闭环与平台失败边界已完成，平台成功样本与 Wiki 实践待继续
 > 创建日期：2026-07-19  
 > 优先级：当前最高  
 > 范围：先跑通真实信息入口到可追溯 Raw、召回和实验性 Wiki 的完整闭环；视觉大模型与 ColPali 延后。
 
 ### 2026-07-19 检查点
 
-- 当前账号自有 Base `Open Knowledge Studio Raw Pipeline Test` 已创建，18 个字段回读通过；旧共享 Base 不再作为测试写入目标。
+- 当前账号自有 Base `Open Knowledge Studio Raw Pipeline Test` 已创建，20 个字段回读通过；旧共享 Base 不再作为测试写入目标。
 - 公开 Anthropic 文章完成 `Base -> Capture Envelope -> Fetch Receipt -> Processing Run -> Raw Bundle v0.2 -> Base 回写`，文本 68 条 evidence，质量为 `partial`。
 - 微信 Challenge 样本回写 `需授权 / CHALLENGE_REQUIRED`，没有 Raw 路径和输出 Dataset，验证了诚实失败。
 - 单 TXT 附件已完成下载、真实 SHA-256、MarkItDown、Raw v0.2 与 Base 回写；单 PDF 附件已完成 MinerU 路由，固定标记和表格值保留，产生 5 条 evidence。
 - W3C 官方 33 页 PDF 直链完成受限下载、内容 SHA-256、MinerU、942 条 evidence、Raw v0.2 与 Base 回写；首次 TLS 瞬时失败诚实记录，显式重试后成功。
 - 公开 JavaScript 页面先回写 `JS_RENDER_REQUIRED` 且不生成 Raw，再由受控浏览器保存渲染 HTML、整页截图和 10 项资源清单，最终生成 2 条 evidence 的 Raw v0.2。
-- connector 32 项测试、Studio 48 项测试通过；本检查点的新变更待提交并推送。
-- 尚未完成：平台视频、404/失效链接、重复/更新真实样本、并发 lease、召回与 Wiki 沙盒。
+- Bilibili 平台视频已走真实 Watch/yt-dlp 路由；服务端返回 HTTP 412，回写 `PLATFORM_EXTRACTOR_FAILED / 可重试失败`，没有生成空 Raw，也没有使用 Cookie 绕过。失败 Run `run-20260719T190439-259bbcc6` 将错误正确归因到 `video` 模态。
+- Worker 已加入本机跨进程文件锁、可见 lease owner/expiry、过期回收和 finally 释放；飞书记录确认租约字段已清空。飞书更新接口没有 CAS，因此这不是多主机分布式锁。
+- 平台媒体未长期保存时，Capture/Raw 明确采用 `reference + content_hash_status=unavailable`，引用清单哈希不得冒充媒体内容哈希。
+- connector 33 项测试、Studio 69 项测试通过；协议与实现保持同一检查点。
+- 尚未完成：平台成功样本、404/失效链接、重复/更新真实样本、多主机原子 claim、召回与 Wiki 沙盒。
 
 ## 1. 当前判断
 
@@ -84,7 +87,8 @@
 - [x] 固定 `run_id`、父 Run、recipe、Job/解析器版本、输入输出 Dataset、逐模态状态和错误。
 - [x] Studio 决定重试；采集器和解析器只返回明确结果。
 - [x] Base 轮询使用 record ID 与 Capture 内容 hash 形成稳定版本；事件 ID 去重待事件接入时补充。
-- [ ] Worker 增加带过期时间的原子 lease/claim，避免两个进程同时处理同一记录。
+- [x] Worker 增加带过期时间的本机原子 lease/claim，避免同一机器上的两个进程同时处理同一记录。
+- [ ] 多主机部署前引入服务端 CAS、事务队列或单一调度者；当前 Base 更新不能证明分布式原子领取。
 
 ### 3.4 Raw Bundle v0.2
 
@@ -99,7 +103,7 @@
 - [x] 普通公开静态网页；
 - [x] JavaScript 渲染网页；
 - [x] 直接文件链接：PDF；图片、Office、音视频直链仍待真实样本；
-- [ ] 平台链接：Bilibili、抖音、YouTube 等；
+- [x] 平台链接：Bilibili、抖音、YouTube 等已完成识别与提取器路由；Bilibili 412 失败边界已真实验收，成功样本待补。
 - [ ] 登录后可见网页；
 - [ ] 分享 token 链接；
 - [ ] 验证码、Cloudflare Challenge、频控或风控页面；
@@ -214,7 +218,8 @@ needs_user_auth | needs_user_action | partial | failed_retryable | failed_final
 - [ ] 事件只触发“重新读取记录”，不能把事件 payload 当完整事实来源。
 - [x] 附件必须走专用下载能力，下载后计算 hash。
 - [x] 回写时只更新 Worker 管理字段，不覆盖用户输入。
-- [ ] 写入冲突时串行化同一记录，保存重试原因。
+- [x] 同机写入以文件锁串行领取同一记录，并保存失败/重试原因。
+- [ ] 多机写入冲突需由服务端 CAS、事务队列或单一调度者解决。
 
 ### 5.4 第一组端到端样本
 
@@ -223,7 +228,7 @@ needs_user_auth | needs_user_action | partial | failed_retryable | failed_final
 1. [x] 公开静态文章链接；
 2. [x] JavaScript 渲染页面；完成 HTTP 停止、受控浏览器快照、截图证据、Raw v0.2 与 Base 回写。
 3. [x] 直接 PDF 链接；完成受限 HTTP 下载、原件 hash、MinerU、Raw v0.2 与 Base 回写。
-4. [ ] Bilibili/YouTube 等平台链接；
+4. [ ] Bilibili/YouTube 等平台链接；已完成 Bilibili 412 诚实失败，仍需一个无需登录且网络可达的成功样本。
 5. [ ] 需要当前用户登录的页面；
 6. [x] 明确出现挑战页或频控的链接；
 7. [ ] 404/过期/错误链接；
@@ -308,11 +313,12 @@ needs_user_auth | needs_user_action | partial | failed_retryable | failed_final
 ### Step 4：轮询 Worker 与幂等
 
 - [x] 领取一条 Base 记录；
-- [ ] 写入 run_id 和带过期时间的原子 lease；当前只有 run_id 和单 Worker 领取。
+- [x] 写入 run_id、lease owner 和过期时间；同机原子领取、异常后的过期回收及正常释放均已实现。
+- [ ] 多主机原子领取需另行引入服务端一致性机制。
 - [x] 生成 Capture Envelope；
 - [x] 调用链接探测器；
 - [x] 回写状态；
-- [ ] 重复轮询不重复处理。
+- [x] 正常状态下重复轮询不重复处理；用户显式勾选重试或 lease 过期时才会重新运行。
 
 验收：相同记录重复扫描不会产生多个无关 Run。
 
@@ -320,8 +326,9 @@ needs_user_auth | needs_user_action | partial | failed_retryable | failed_final
 
 - [x] 公开 HTML 快照；
 - [x] 直接文件下载；已验收 PDF，其他 MIME 仍待样本。
-- [ ] yt-dlp/Watch Skill 平台路线；
-- [ ] 失败按标准错误码回写。
+- [x] yt-dlp/Watch Skill 平台路线已复用，未重新开发提取器。
+- [x] Bilibili HTTP 412 已按 `PLATFORM_EXTRACTOR_FAILED` 回写并保存失败 Run。
+- [ ] 补充一个平台成功样本，验收字幕/ASR、帧、OCR 与引用来源 Raw v0.2。
 
 验收：至少静态文章、PDF、平台视频各成功一条。
 

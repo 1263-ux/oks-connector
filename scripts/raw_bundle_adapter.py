@@ -2798,6 +2798,9 @@ def finalize_bundle_v2(
 
     source_rel = primary.relative_to(bundle).as_posix()
     source_hash = sha256_file(primary)
+    capture_snapshot = capture.get("source_snapshot") if isinstance(capture.get("source_snapshot"), dict) else {}
+    snapshot_kind = capture_snapshot.get("kind", "content")
+    content_hash_status = capture_snapshot.get("content_hash_status", "verified")
     source_entity = f"entity:source:{source_hash[:16]}"
     content_entity = f"entity:content:{sha256_file(bundle / 'content.md')[:16]}"
     evidence_entity = f"entity:evidence:{sha256_file(bundle / 'evidence.jsonl')[:16]}"
@@ -2826,13 +2829,15 @@ def finalize_bundle_v2(
                 "path": source_rel,
                 "sha256": source_hash,
                 "media_type": metadata.get("source", {}).get("content_type") if isinstance(metadata.get("source"), dict) else None,
+                "snapshot_kind": snapshot_kind,
+                "content_hash_status": content_hash_status,
                 "primary_source": True,
             }
         ],
         "derived": [],
         "provenance": {
             "entities": [
-                {"id": source_entity, "path": source_rel, "primary_source": True},
+                {"id": source_entity, "path": source_rel, "primary_source": True, "snapshot_kind": snapshot_kind, "content_hash_status": content_hash_status},
                 {"id": content_entity, "path": "content.md"},
                 {"id": evidence_entity, "path": "evidence.jsonl"},
             ],
@@ -2904,6 +2909,10 @@ def validate_bundle_v2(bundle: Path) -> dict[str, Any]:
                 errors.append(f"missing source entity: {item.get('path')}")
             elif item.get("sha256") != sha256_file(path):
                 errors.append(f"source hash mismatch: {item.get('path')}")
+            if item.get("snapshot_kind", "content") not in {"content", "reference"}:
+                errors.append(f"invalid source snapshot_kind: {item.get('snapshot_kind')}")
+            if item.get("content_hash_status", "verified") not in {"verified", "unavailable"}:
+                errors.append(f"invalid source content_hash_status: {item.get('content_hash_status')}")
     relations = manifest.get("provenance", {}).get("relations", [])
     relation_types = {item.get("type") for item in relations if isinstance(item, dict)}
     for required in ("used", "wasGeneratedBy", "wasDerivedFrom"):

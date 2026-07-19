@@ -50,6 +50,8 @@
           "path": {"type": "string", "pattern": "^source/"},
           "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
           "media_type": {"type": ["string", "null"]},
+          "snapshot_kind": {"enum": ["content", "reference"]},
+          "content_hash_status": {"enum": ["verified", "unavailable"]},
           "primary_source": {"type": "boolean"}
         }
       }

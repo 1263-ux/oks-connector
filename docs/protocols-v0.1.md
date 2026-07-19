@@ -16,6 +16,8 @@
 4. 公网文件或浏览器页面取得快照后，`source_snapshot` 纳入最终 URL、MIME、大小和原件 SHA-256，再重新计算最终 Capture hash；
 5. 不纳入 `capture_id/captured_at/submitted_by/capture_adapter` 等运行元数据。
 
+平台流媒体没有被长期保留时，`source_snapshot.kind=reference` 且 `content_hash_status=unavailable`。此时 `sha256` 只校验平台来源引用清单，绝不能宣称它是整段媒体的内容哈希。若确实保存了原媒体，才允许使用 `kind=content` 与 `content_hash_status=verified`。
+
 因此，同一条飞书记录只要正文、备注、附件列表/附件内容或同 URL 的实际快照内容发生变化，就会产生新的 `content_hash`。URL 相同不能视为同一 Capture。
 
 ### B. Capability Manifest
@@ -65,4 +67,5 @@ processing-runs.jsonl
 
 - 只有 `bundle.json` 通过 Schema、必需文件存在且 `quality-report.json` 一致时，Base 才能写 `Raw就绪`。
 - CAPTCHA、登录墙或访问限制写 `needs_user_action/需授权`，不绕过、不伪造正文。
+- 平台提取器遇到 412、403、登录或地域限制时保留失败 Run；在未取得合规内容前不创建空 Raw Bundle，也不自动注入浏览器 Cookie。
 - Raw 就绪不等于进入 Wiki；Wiki 晋升始终需要独立候选与人工审核。
