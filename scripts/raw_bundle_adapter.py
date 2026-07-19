@@ -13,9 +13,12 @@ import argparse
 import base64
 import difflib
 import hashlib
+import ipaddress
 import json
 import os
 import re
+import socket
+import ssl
 import shutil
 import sys
 import tempfile
@@ -24,12 +27,16 @@ import zipfile
 import xml.etree.ElementTree as ET
 from dataclasses import asdict
 from datetime import datetime, timezone
+from email.message import Message
 from pathlib import Path
 from typing import Any, Iterable
-from urllib.parse import urlparse
+from urllib.error import HTTPError, URLError
+from urllib.parse import urldefrag, urljoin, urlparse
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 SCHEMA_VERSION = "raw-multimodal/v0.1"
+FETCH_RECEIPT_VERSION = "oks-fetch-receipt/v0.1"
 PLUGIN_VERSION = "0.1.0"
 _WATCH_OVERRIDE_LOCK = threading.Lock()
 
@@ -142,10 +149,32 @@ def build_parser() -> argparse.ArgumentParser:
     )
     route.add_argument("source")
 
+    probe = subparsers.add_parser(
+        "probe",
+        help="Safely inspect one public HTTP(S) URL and emit a Fetch Receipt.",
+    )
+    probe.add_argument("source")
+    probe.add_argument("--timeout", type=float, default=15.0)
+    probe.add_argument("--max-bytes", type=int, default=64 * 1024)
+    probe.add_argument("--max-redirects", type=int, default=5)
+
     validate = subparsers.add_parser(
         "validate", help="Validate an existing Raw bundle without modifying it."
     )
     validate.add_argument("bundle", type=Path)
+
+    finalize_v2 = subparsers.add_parser(
+        "finalize-v2",
+        help="Add the Raw Bundle v0.2 manifest, source snapshot, provenance, and run journal to a validated v0.1 bundle.",
+    )
+    finalize_v2.add_argument("bundle", type=Path)
+    finalize_v2.add_argument("--capture-envelope", type=Path, required=True)
+    finalize_v2.add_argument("--processing-run", type=Path, required=True)
+
+    validate_v2 = subparsers.add_parser(
+        "validate-v2", help="Validate Raw Bundle v0.2 structure and provenance invariants."
+    )
+    validate_v2.add_argument("bundle", type=Path)
     return parser
 
 
@@ -236,6 +265,290 @@ def source_identity(
 
 def is_url(value: str) -> bool:
     return urlparse(value).scheme.lower() in {"http", "https"}
+
+
+class ProbeError(RuntimeError):
+    """One stable, user-facing URL probe failure."""
+
+    def __init__(self, code: str, message: str, *, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.code = code
+        self.retryable = retryable
+
+
+def normalize_public_http_url(value: str) -> str:
+    """Normalize a public HTTP(S) URL without treating it as authorization."""
+    candidate, _fragment = urldefrag(value.strip())
+    parsed = urlparse(candidate)
+    if parsed.scheme.lower() not in {"http", "https"}:
+        raise ProbeError("INVALID_URL", "only http and https URLs are supported")
+    if not parsed.hostname:
+        raise ProbeError("INVALID_URL", "URL has no hostname")
+    if parsed.username is not None or parsed.password is not None:
+        raise ProbeError("INVALID_URL", "credentials embedded in URLs are not accepted")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ProbeError("INVALID_URL", str(exc)) from exc
+    return parsed._replace(scheme=parsed.scheme.lower()).geturl()
+
+
+def assert_public_network_target(url: str) -> list[str]:
+    """Resolve a URL and reject loopback, private, link-local and reserved targets."""
+    parsed = urlparse(url)
+    assert parsed.hostname
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        addresses = socket.getaddrinfo(
+            parsed.hostname, port, type=socket.SOCK_STREAM
+        )
+    except socket.gaierror as exc:
+        raise ProbeError("DNS_FAILED", str(exc), retryable=True) from exc
+    resolved: list[str] = []
+    for address in addresses:
+        raw_ip = address[4][0].split("%", 1)[0]
+        ip = ipaddress.ip_address(raw_ip)
+        if not ip.is_global:
+            raise ProbeError(
+                "INVALID_URL",
+                f"target resolves to a non-public address: {ip.compressed}",
+            )
+        if ip.compressed not in resolved:
+            resolved.append(ip.compressed)
+    if not resolved:
+        raise ProbeError("DNS_FAILED", "hostname resolved to no usable address", retryable=True)
+    return resolved
+
+
+class SafeProbeRedirectHandler(HTTPRedirectHandler):
+    def __init__(self, max_redirects: int) -> None:
+        super().__init__()
+        self.max_redirects = max_redirects
+        self.redirects: list[dict[str, Any]] = []
+
+    def redirect_request(
+        self,
+        req: Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Message,
+        newurl: str,
+    ) -> Request | None:
+        if len(self.redirects) >= self.max_redirects:
+            raise ProbeError("REDIRECT_LOOP", "redirect limit exceeded")
+        target = normalize_public_http_url(urljoin(req.full_url, newurl))
+        assert_public_network_target(target)
+        self.redirects.append({"status": code, "from": req.full_url, "to": target})
+        return super().redirect_request(req, fp, code, msg, headers, target)
+
+
+def _header_value(headers: Any, name: str) -> str | None:
+    value = headers.get(name) if headers is not None else None
+    return str(value) if value is not None else None
+
+
+def _looks_like_challenge(sample: bytes, final_url: str | None = None) -> bool:
+    text = sample.decode("utf-8", errors="ignore").lower()
+    strong_markers = (
+        "cf-chl-",
+        "cloudflare challenge",
+        "challenges.cloudflare.com",
+        "cf-turnstile",
+        "g-recaptcha",
+        "h-captcha",
+        "id=\"captcha\"",
+        "id='captcha'",
+    )
+    if any(marker in text for marker in strong_markers):
+        return True
+    if final_url:
+        parsed = urlparse(final_url)
+        location = f"{parsed.path}?{parsed.query}".lower()
+        return "captcha" in location or "challenge" in location
+    return False
+
+
+def _looks_script_only(sample: bytes) -> bool:
+    text = sample.decode("utf-8", errors="ignore")
+    without_scripts = re.sub(r"<script\b[^>]*>.*?</script>", " ", text, flags=re.I | re.S)
+    without_tags = re.sub(r"<[^>]+>", " ", without_scripts)
+    visible = re.sub(r"\s+", " ", without_tags).strip()
+    return len(visible) < 80 and bool(re.search(r"<script\b", text, flags=re.I))
+
+
+def _error_receipt(
+    source: str,
+    normalized: str | None,
+    code: str,
+    message: str,
+    *,
+    retryable: bool,
+    started_at: str,
+    redirects: list[dict[str, Any]] | None = None,
+    http_status: int | None = None,
+) -> dict[str, Any]:
+    return {
+        "schema_version": FETCH_RECEIPT_VERSION,
+        "status": "failed_retryable" if retryable else "failed_final",
+        "source_url": source,
+        "normalized_url": normalized,
+        "final_url": redirects[-1]["to"] if redirects else normalized,
+        "started_at": started_at,
+        "finished_at": datetime.now(timezone.utc).isoformat(),
+        "fetch_mode": "http_probe",
+        "http_status": http_status,
+        "redirects": redirects or [],
+        "error": {"code": code, "message": message, "retryable": retryable},
+        "next_action": "retry" if retryable else "user_review",
+    }
+
+
+def probe_url(
+    source: str,
+    *,
+    timeout: float = 15.0,
+    max_bytes: int = 64 * 1024,
+    max_redirects: int = 5,
+    opener: Any | None = None,
+    resolved_addresses: list[str] | None = None,
+) -> dict[str, Any]:
+    """Inspect one URL without bypassing authentication or anti-bot controls."""
+    started_at = datetime.now(timezone.utc).isoformat()
+    normalized: str | None = None
+    redirect_handler = SafeProbeRedirectHandler(max_redirects)
+    try:
+        if timeout <= 0 or max_bytes <= 0 or max_redirects < 0:
+            raise ProbeError("INVALID_ARGUMENT", "probe limits must be positive")
+        normalized = normalize_public_http_url(source)
+        addresses = resolved_addresses or assert_public_network_target(normalized)
+        client = opener or build_opener(redirect_handler)
+        request = Request(
+            normalized,
+            headers={
+                "User-Agent": f"oks-connector/{PLUGIN_VERSION} (+single-url-probe)",
+                "Accept": "text/html,application/xhtml+xml,application/pdf,image/*,audio/*,video/*,*/*;q=0.1",
+            },
+            method="GET",
+        )
+        with client.open(request, timeout=timeout) as response:
+            status = int(getattr(response, "status", response.getcode()))
+            final_url = normalize_public_http_url(response.geturl())
+            if not redirect_handler.redirects and final_url != normalized:
+                assert_public_network_target(final_url)
+            content_type = (_header_value(response.headers, "Content-Type") or "").split(";", 1)[0].strip().lower()
+            content_length_text = _header_value(response.headers, "Content-Length")
+            content_length = int(content_length_text) if content_length_text and content_length_text.isdigit() else None
+            sample = response.read(max_bytes + 1)
+        sample_truncated = len(sample) > max_bytes
+        sample = sample[:max_bytes]
+        route = route_plan(final_url)
+        next_action = "direct_http_snapshot"
+        status_name = "ok"
+        error: dict[str, Any] | None = None
+        if _looks_like_challenge(sample, final_url):
+            status_name = "needs_user_action"
+            next_action = "visible_browser_or_manual_snapshot"
+            error = {
+                "code": "CHALLENGE_REQUIRED",
+                "message": "challenge or CAPTCHA detected; automatic bypass is not attempted",
+                "retryable": False,
+            }
+        elif content_length is not None and content_length > max_bytes and route["source_type"] == "unknown":
+            next_action = "review_size_before_download"
+        elif content_type in {"text/html", "application/xhtml+xml"} and _looks_script_only(sample):
+            next_action = "browser_public"
+            error = {
+                "code": "JS_RENDER_REQUIRED",
+                "message": "HTTP response contains little visible text and requires browser rendering",
+                "retryable": False,
+            }
+        elif route["platform"] in {"bilibili", "douyin", "youtube"}:
+            next_action = "platform_extractor"
+        elif route["source_type"] != "unknown":
+            next_action = "download_then_route"
+        return {
+            "schema_version": FETCH_RECEIPT_VERSION,
+            "status": status_name,
+            "source_url": source,
+            "normalized_url": normalized,
+            "final_url": final_url,
+            "started_at": started_at,
+            "finished_at": datetime.now(timezone.utc).isoformat(),
+            "fetch_mode": "http_probe",
+            "http_status": status,
+            "content_type": content_type or None,
+            "content_length": content_length,
+            "sample_bytes": len(sample),
+            "sample_truncated": sample_truncated,
+            "sample_sha256": hashlib.sha256(sample).hexdigest(),
+            "resolved_addresses": addresses,
+            "redirects": redirect_handler.redirects,
+            "route_plan": route,
+            "robots": {"checked": False, "reason": "site crawl is not performed by probe v0.1"},
+            "error": error,
+            "next_action": next_action,
+        }
+    except ProbeError as exc:
+        return _error_receipt(
+            source,
+            normalized,
+            exc.code,
+            str(exc),
+            retryable=exc.retryable,
+            started_at=started_at,
+            redirects=redirect_handler.redirects,
+        )
+    except HTTPError as exc:
+        try:
+            sample = exc.read(max_bytes)
+        except Exception:
+            sample = b""
+        if _looks_like_challenge(sample, getattr(exc, "url", None)):
+            code, retryable = "CHALLENGE_REQUIRED", False
+        elif exc.code in {401, 407}:
+            code, retryable = "AUTH_REQUIRED", False
+        elif exc.code in {403, 451}:
+            code, retryable = "FORBIDDEN", False
+        elif exc.code == 404:
+            code, retryable = "NOT_FOUND", False
+        elif exc.code == 429:
+            code, retryable = "RATE_LIMITED", True
+        elif 500 <= exc.code <= 599:
+            code, retryable = "UPSTREAM_UNAVAILABLE", True
+        else:
+            code, retryable = "HTTP_ERROR", False
+        receipt = _error_receipt(
+            source,
+            normalized,
+            code,
+            f"HTTP {exc.code}: {exc.reason}",
+            retryable=retryable,
+            started_at=started_at,
+            redirects=redirect_handler.redirects,
+            http_status=exc.code,
+        )
+        if code in {"AUTH_REQUIRED", "CHALLENGE_REQUIRED"}:
+            receipt["status"] = "needs_user_action"
+            receipt["next_action"] = "visible_browser_or_manual_snapshot"
+        if exc.code == 429:
+            receipt["retry_after"] = _header_value(exc.headers, "Retry-After")
+        return receipt
+    except (socket.timeout, TimeoutError) as exc:
+        return _error_receipt(source, normalized, "FETCH_TIMEOUT", str(exc), retryable=True, started_at=started_at)
+    except ssl.SSLError as exc:
+        return _error_receipt(source, normalized, "TLS_FAILED", str(exc), retryable=False, started_at=started_at)
+    except URLError as exc:
+        reason = exc.reason
+        if isinstance(reason, socket.gaierror):
+            code, retryable = "DNS_FAILED", True
+        elif isinstance(reason, (socket.timeout, TimeoutError)):
+            code, retryable = "FETCH_TIMEOUT", True
+        elif isinstance(reason, ssl.SSLError):
+            code, retryable = "TLS_FAILED", False
+        else:
+            code, retryable = "NETWORK_FAILED", True
+        return _error_receipt(source, normalized, code, str(reason), retryable=retryable, started_at=started_at)
 
 
 def platform_for(source: str) -> str:
@@ -2259,6 +2572,217 @@ def validate_bundle(bundle: Path) -> dict[str, Any]:
     }
 
 
+RAW_V2_VERSION = "raw-multimodal/v0.2"
+
+
+def _read_json_object(path: Path) -> dict[str, Any]:
+    value = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError(f"expected JSON object: {path}")
+    return value
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+
+
+def _source_snapshot(bundle: Path, metadata: dict[str, Any]) -> Path:
+    candidates = [bundle / "assets" / "page.html"]
+    source = metadata.get("source")
+    if isinstance(source, dict) and source.get("path"):
+        candidates.append(Path(str(source["path"])).expanduser())
+    candidate = next((path.resolve() for path in candidates if path.is_file()), None)
+    if candidate is None:
+        raise ValueError("v0.2 requires a primary source snapshot; none was found")
+    source_dir = bundle / "source"
+    source_dir.mkdir(exist_ok=True)
+    suffix = candidate.suffix or ".bin"
+    destination = source_dir / f"primary{suffix.lower()}"
+    if candidate != destination.resolve():
+        shutil.copy2(candidate, destination)
+    return destination
+
+
+def finalize_bundle_v2(
+    bundle: Path,
+    capture_envelope_path: Path,
+    processing_run_path: Path,
+) -> dict[str, Any]:
+    bundle = bundle.expanduser().resolve()
+    legacy = validate_bundle(bundle)
+    if not legacy["valid"]:
+        raise ValueError(f"legacy bundle is invalid: {legacy['errors']}")
+    capture = _read_json_object(capture_envelope_path.expanduser().resolve())
+    run = _read_json_object(processing_run_path.expanduser().resolve())
+    if capture.get("schema_version") != "oks-capture-envelope/v0.2":
+        raise ValueError("capture envelope must use oks-capture-envelope/v0.2")
+    if run.get("schema_version") != "oks-processing-run/v0.2":
+        raise ValueError("processing run must use oks-processing-run/v0.2")
+    if capture.get("capture_id") != run.get("capture_id"):
+        raise ValueError("capture_id differs between Capture Envelope and Processing Run")
+    if run.get("status") not in {"complete", "partial"}:
+        raise ValueError("only a successful or partial run can finalize a Raw Bundle")
+
+    metadata = _read_json_object(bundle / "metadata.json")
+    quality = _read_json_object(bundle / "quality-report.json")
+    primary = _source_snapshot(bundle, metadata)
+    (bundle / "assets").mkdir(exist_ok=True)
+    (bundle / "derived").mkdir(exist_ok=True)
+    run_journal = bundle / "processing-runs.jsonl"
+    existing_runs: list[dict[str, Any]] = []
+    if run_journal.is_file():
+        for line in run_journal.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                existing_runs.append(json.loads(line))
+    existing_runs = [item for item in existing_runs if item.get("run_id") != run.get("run_id")]
+    existing_runs.append(run)
+    _atomic_write_text(
+        run_journal,
+        "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in existing_runs),
+    )
+
+    source_rel = primary.relative_to(bundle).as_posix()
+    source_hash = sha256_file(primary)
+    source_entity = f"entity:source:{source_hash[:16]}"
+    content_entity = f"entity:content:{sha256_file(bundle / 'content.md')[:16]}"
+    evidence_entity = f"entity:evidence:{sha256_file(bundle / 'evidence.jsonl')[:16]}"
+    activity = f"activity:{run['run_id']}"
+    agent = f"agent:{run['job']['name']}:{run['job']['version']}"
+    manifest = {
+        "schema_version": RAW_V2_VERSION,
+        "bundle_id": f"bundle:{capture['capture_id']}:{run['run_id']}",
+        "capture_id": capture["capture_id"],
+        "content_hash": capture["content_hash"],
+        "recipe_version": run["recipe_version"],
+        "processing_status": run["status"],
+        "files": {
+            "manifest": "bundle.json",
+            "content": "content.md",
+            "evidence": "evidence.jsonl",
+            "quality_report": "quality-report.json",
+            "processing_runs": "processing-runs.jsonl",
+            "source_dir": "source/",
+            "assets_dir": "assets/",
+            "derived_dir": "derived/",
+        },
+        "sources": [
+            {
+                "entity_id": source_entity,
+                "path": source_rel,
+                "sha256": source_hash,
+                "media_type": metadata.get("source", {}).get("content_type") if isinstance(metadata.get("source"), dict) else None,
+                "primary_source": True,
+            }
+        ],
+        "derived": [],
+        "provenance": {
+            "entities": [
+                {"id": source_entity, "path": source_rel, "primary_source": True},
+                {"id": content_entity, "path": "content.md"},
+                {"id": evidence_entity, "path": "evidence.jsonl"},
+            ],
+            "activities": [
+                {"id": activity, "run_id": run["run_id"], "started_at": run["started_at"], "finished_at": run["finished_at"], "status": run["status"]}
+            ],
+            "agents": [
+                {"id": agent, "type": "SoftwareAgent", "name": run["job"]["name"], "version": run["job"]["version"], "capability": run["job"].get("capability")}
+            ],
+            "relations": [
+                {"type": "used", "subject": activity, "object": source_entity},
+                {"type": "wasGeneratedBy", "subject": content_entity, "object": activity},
+                {"type": "wasGeneratedBy", "subject": evidence_entity, "object": activity},
+                {"type": "wasDerivedFrom", "subject": content_entity, "object": source_entity},
+                {"type": "wasDerivedFrom", "subject": evidence_entity, "object": source_entity},
+            ],
+        },
+        "warnings": list(quality.get("warnings") or []),
+    }
+    _atomic_write_text(bundle / "bundle.json", json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
+    report = validate_bundle_v2(bundle)
+    if not report["valid"]:
+        raise ValueError(f"v0.2 bundle validation failed: {report['errors']}")
+    return report
+
+
+def validate_bundle_v2(bundle: Path) -> dict[str, Any]:
+    bundle = bundle.expanduser().resolve()
+    errors: list[str] = []
+    manifest_path = bundle / "bundle.json"
+    if not manifest_path.is_file():
+        return {"valid": False, "bundle": str(bundle), "schema_version": None, "errors": ["missing bundle.json"]}
+    try:
+        manifest = _read_json_object(manifest_path)
+    except Exception as exc:
+        return {"valid": False, "bundle": str(bundle), "schema_version": None, "errors": [str(exc)]}
+    if manifest.get("schema_version") != RAW_V2_VERSION:
+        errors.append("schema_version must be raw-multimodal/v0.2")
+    expected_files = {
+        "manifest": "bundle.json",
+        "content": "content.md",
+        "evidence": "evidence.jsonl",
+        "quality_report": "quality-report.json",
+        "processing_runs": "processing-runs.jsonl",
+        "source_dir": "source/",
+        "assets_dir": "assets/",
+        "derived_dir": "derived/",
+    }
+    if manifest.get("files") != expected_files:
+        errors.append("files must match the stable v0.2 layout")
+    for name in ("bundle.json", "content.md", "evidence.jsonl", "quality-report.json", "processing-runs.jsonl"):
+        if not (bundle / name).is_file():
+            errors.append(f"missing required file: {name}")
+    for name in ("source", "assets", "derived"):
+        if not (bundle / name).is_dir():
+            errors.append(f"missing required directory: {name}/")
+    sources = manifest.get("sources")
+    if not isinstance(sources, list) or not sources:
+        errors.append("sources must contain at least one primary source")
+    else:
+        if not any(item.get("primary_source") is True for item in sources if isinstance(item, dict)):
+            errors.append("sources must mark a primary source")
+        for item in sources:
+            if not isinstance(item, dict):
+                errors.append("source entry must be an object")
+                continue
+            path = bundle / str(item.get("path", ""))
+            if not path.is_file():
+                errors.append(f"missing source entity: {item.get('path')}")
+            elif item.get("sha256") != sha256_file(path):
+                errors.append(f"source hash mismatch: {item.get('path')}")
+    relations = manifest.get("provenance", {}).get("relations", [])
+    relation_types = {item.get("type") for item in relations if isinstance(item, dict)}
+    for required in ("used", "wasGeneratedBy", "wasDerivedFrom"):
+        if required not in relation_types:
+            errors.append(f"missing provenance relation: {required}")
+    try:
+        runs = [json.loads(line) for line in (bundle / "processing-runs.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+        if not runs:
+            errors.append("processing-runs.jsonl is empty")
+        if not any(run.get("capture_id") == manifest.get("capture_id") for run in runs if isinstance(run, dict)):
+            errors.append("no processing run matches bundle capture_id")
+    except Exception as exc:
+        errors.append(f"invalid processing-runs.jsonl: {exc}")
+    return {
+        "valid": not errors,
+        "bundle": str(bundle),
+        "schema_version": manifest.get("schema_version"),
+        "bundle_id": manifest.get("bundle_id"),
+        "processing_status": manifest.get("processing_status"),
+        "errors": errors,
+        "warnings": manifest.get("warnings", []),
+    }
+
+
 def bundle_protocol_result(bundle: Path) -> dict[str, Any]:
     """Return the Level-1 JSON envelope for one generated Raw bundle."""
     bundle = bundle.expanduser().resolve()
@@ -2322,8 +2846,29 @@ def main() -> int:
         if args.command == "route":
             emit_json(route_plan(args.source), indent=2)
             return 0
+        if args.command == "probe":
+            receipt = probe_url(
+                args.source,
+                timeout=args.timeout,
+                max_bytes=args.max_bytes,
+                max_redirects=args.max_redirects,
+            )
+            emit_json(receipt, indent=2)
+            return 0 if receipt["status"] in {"ok", "needs_user_action"} else 2
         if args.command == "validate":
             report = validate_bundle(args.bundle)
+            emit_json(report, indent=2)
+            return 0 if report["valid"] else 2
+        if args.command == "finalize-v2":
+            report = finalize_bundle_v2(
+                args.bundle,
+                args.capture_envelope,
+                args.processing_run,
+            )
+            emit_json(report, indent=2)
+            return 0
+        if args.command == "validate-v2":
+            report = validate_bundle_v2(args.bundle)
             emit_json(report, indent=2)
             return 0 if report["valid"] else 2
         raise AssertionError(args.command)

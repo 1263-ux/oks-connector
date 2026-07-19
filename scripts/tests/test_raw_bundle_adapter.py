@@ -5,6 +5,7 @@ import sys
 import tomllib
 import zipfile
 from argparse import Namespace
+from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,6 +15,115 @@ SPEC = importlib.util.spec_from_file_location("raw_bundle_adapter", MODULE_PATH)
 assert SPEC and SPEC.loader
 adapter = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(adapter)
+
+
+class FakeProbeResponse:
+    def __init__(
+        self,
+        body,
+        *,
+        url="https://example.com/article",
+        content_type="text/html",
+        status=200,
+    ):
+        self._body = io.BytesIO(body)
+        self._url = url
+        self.status = status
+        self.headers = Message()
+        self.headers["Content-Type"] = content_type
+        self.headers["Content-Length"] = str(len(body))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def getcode(self):
+        return self.status
+
+    def geturl(self):
+        return self._url
+
+    def read(self, size=-1):
+        return self._body.read(size)
+
+
+class FakeProbeOpener:
+    def __init__(self, response):
+        self.response = response
+        self.requests = []
+
+    def open(self, request, timeout):
+        self.requests.append((request, timeout))
+        return self.response
+
+
+def test_probe_rejects_non_http_and_private_targets():
+    invalid = adapter.probe_url("file:///etc/passwd")
+    assert invalid["status"] == "failed_final"
+    assert invalid["error"]["code"] == "INVALID_URL"
+
+    try:
+        adapter.assert_public_network_target("http://127.0.0.1/admin")
+    except adapter.ProbeError as exc:
+        assert exc.code == "INVALID_URL"
+        assert "non-public" in str(exc)
+    else:
+        raise AssertionError("private target was accepted")
+
+
+def test_probe_public_html_emits_fetch_receipt():
+    body = (
+        "<html><body><article>"
+        + "Public article text. " * 10
+        + "</article></body></html>"
+    ).encode()
+    opener = FakeProbeOpener(FakeProbeResponse(body))
+
+    receipt = adapter.probe_url(
+        "https://example.com/article#section",
+        opener=opener,
+        resolved_addresses=["93.184.216.34"],
+    )
+
+    assert receipt["schema_version"] == adapter.FETCH_RECEIPT_VERSION
+    assert receipt["status"] == "ok"
+    assert receipt["normalized_url"] == "https://example.com/article"
+    assert receipt["next_action"] == "direct_http_snapshot"
+    assert receipt["http_status"] == 200
+    assert receipt["robots"]["checked"] is False
+    assert opener.requests[0][1] == 15.0
+
+
+def test_probe_script_only_page_requires_browser_without_claiming_failure():
+    body = b"<html><body><div id='root'></div><script src='/app.js'></script></body></html>"
+    receipt = adapter.probe_url(
+        "https://example.com/app",
+        opener=FakeProbeOpener(
+            FakeProbeResponse(body, url="https://example.com/app")
+        ),
+        resolved_addresses=["93.184.216.34"],
+    )
+
+    assert receipt["status"] == "ok"
+    assert receipt["error"]["code"] == "JS_RENDER_REQUIRED"
+    assert receipt["next_action"] == "browser_public"
+
+
+def test_probe_challenge_stops_for_user_action():
+    body = b"<html><body><div class='cf-chl-widget'>Cloudflare challenge CAPTCHA</div></body></html>"
+    receipt = adapter.probe_url(
+        "https://example.com/protected",
+        opener=FakeProbeOpener(
+            FakeProbeResponse(body, url="https://example.com/protected")
+        ),
+        resolved_addresses=["93.184.216.34"],
+    )
+
+    assert receipt["status"] == "needs_user_action"
+    assert receipt["error"]["code"] == "CHALLENGE_REQUIRED"
+    assert receipt["next_action"] == "visible_browser_or_manual_snapshot"
 
 
 def test_emit_json_writes_unicode_as_utf8_bytes(monkeypatch):
@@ -694,3 +804,50 @@ def test_cli_failure_is_machine_readable(monkeypatch, capsys, tmp_path):
     assert payload["contract"] == adapter.SCHEMA_VERSION
     assert payload["error_type"] == "RuntimeError"
     assert payload["error"] == "ocr unavailable"
+
+
+def test_finalize_v2_preserves_legacy_content_and_adds_provenance(monkeypatch, tmp_path):
+    bundle = tmp_path / "bundle"
+    (bundle / "assets").mkdir(parents=True)
+    (bundle / "content.md").write_text("# Extracted\n", encoding="utf-8")
+    (bundle / "evidence.jsonl").write_text('{"id":"e1"}\n', encoding="utf-8")
+    (bundle / "assets" / "page.html").write_text("<html>source</html>", encoding="utf-8")
+    (bundle / "metadata.json").write_text(
+        json.dumps({"schema_version": adapter.SCHEMA_VERSION, "source": {"content_type": "text/html"}}),
+        encoding="utf-8",
+    )
+    (bundle / "quality-report.json").write_text(json.dumps({"warnings": ["partial images"]}), encoding="utf-8")
+    capture = {
+        "schema_version": "oks-capture-envelope/v0.2",
+        "capture_id": "capture-1",
+        "content_hash": "a" * 64,
+    }
+    run = {
+        "schema_version": "oks-processing-run/v0.2",
+        "run_id": "run-1",
+        "capture_id": "capture-1",
+        "recipe_version": "recipe-1",
+        "status": "partial",
+        "started_at": "2026-07-19T00:00:00+00:00",
+        "finished_at": "2026-07-19T00:01:00+00:00",
+        "job": {"name": "web", "version": "1.0", "capability": "web.trafilatura"},
+    }
+    capture_path = tmp_path / "capture.json"
+    run_path = tmp_path / "run.json"
+    capture_path.write_text(json.dumps(capture), encoding="utf-8")
+    run_path.write_text(json.dumps(run), encoding="utf-8")
+    monkeypatch.setattr(adapter, "validate_bundle", lambda _: {"valid": True, "errors": []})
+
+    report = adapter.finalize_bundle_v2(bundle, capture_path, run_path)
+
+    assert report["valid"] is True
+    assert report["schema_version"] == adapter.RAW_V2_VERSION
+    assert (bundle / "content.md").read_text(encoding="utf-8") == "# Extracted\n"
+    manifest = json.loads((bundle / "bundle.json").read_text(encoding="utf-8"))
+    assert manifest["content_hash"] == "a" * 64
+    assert {item["type"] for item in manifest["provenance"]["relations"]} == {
+        "used",
+        "wasGeneratedBy",
+        "wasDerivedFrom",
+    }
+    assert (bundle / "source" / "primary.html").is_file()
