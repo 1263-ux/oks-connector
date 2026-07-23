@@ -6,3 +6,7 @@ __pycache__/
 .venv-*/
 build/
 dist/
+
+# Local agent permissions and runtime evidence
+.claude/settings.local.json
+.oks/
