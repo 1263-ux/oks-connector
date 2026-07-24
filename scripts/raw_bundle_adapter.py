@@ -13,6 +13,7 @@ import argparse
 import base64
 import difflib
 import hashlib
+import importlib.util
 import ipaddress
 import json
 import os
@@ -20,9 +21,12 @@ import re
 import socket
 import ssl
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
+import time
+import uuid
 import zipfile
 import xml.etree.ElementTree as ET
 from dataclasses import asdict
@@ -51,6 +55,20 @@ def emit_json(value: Any, *, indent: int | None = None) -> None:
         return
     sys.stdout.write(payload)
     sys.stdout.flush()
+
+
+def emit_progress(enabled: bool, phase: str, fraction: float, eta_seconds: int | None) -> None:
+    """Emit machine-readable progress on stderr without corrupting CLI JSON output."""
+    if not enabled:
+        return
+    payload = {
+        "event": "progress",
+        "phase": phase,
+        "percent": round(max(0.0, min(1.0, fraction)) * 100, 1),
+        "estimated_remaining_seconds": eta_seconds,
+    }
+    sys.stderr.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stderr.flush()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -107,6 +125,12 @@ def build_parser() -> argparse.ArgumentParser:
     watch.add_argument("--ocr-roi")
     watch.add_argument("--screen-change-threshold", type=float, default=6.0)
     watch.add_argument("--screen-sample-seconds", type=float, default=1.0)
+    watch.add_argument(
+        "--evidence-tier", choices=("quick", "forensic"), default="forensic",
+        help="quick keeps transcript-only extraction; forensic uses subtitle topic anchors before visual evidence.",
+    )
+    watch.add_argument("--progress", action="store_true", help="Write JSONL progress events to stderr.")
+    watch.add_argument("--timeout-seconds", type=float, help="Deadline supplied by ingest for progress ETA reporting.")
     watch.add_argument("--transcript-only", action="store_true")
     watch.add_argument("--no-local-whisper", action="store_true")
     watch.add_argument(
@@ -143,6 +167,33 @@ def build_parser() -> argparse.ArgumentParser:
     image.add_argument("--warning", action="append", default=[])
     image.add_argument("--benchmark", action="store_true")
     image.add_argument("--overwrite", action="store_true")
+
+    ingest = subparsers.add_parser(
+        "ingest",
+        help="Route one supported source to its installed extractor and emit a Raw bundle.",
+    )
+    ingest.add_argument("source")
+    ingest.add_argument("--output", type=Path)
+    ingest.add_argument("--title")
+    ingest.add_argument(
+        "--mode",
+        choices=("quick", "forensic", "fast", "full"),
+        default="quick",
+        help="quick (legacy: fast) uses captions only; forensic (legacy: full) adds subtitle-anchored visual evidence.",
+    )
+    ingest.add_argument(
+        "--subtitle-langs",
+        default="zh.*,ai-zh,en.*",
+        help="Caption language patterns passed to Watch/yt-dlp.",
+    )
+    ingest.add_argument("--mineru-backend", default="pipeline")
+    ingest.add_argument("--mineru-method", default="auto")
+    ingest.add_argument("--overwrite", action="store_true")
+    ingest.add_argument(
+        "--timeout-seconds", type=float,
+        help="Whole extractor deadline. Defaults to 120 seconds for quick and 900 seconds for forensic.",
+    )
+    ingest.add_argument("--progress", action="store_true", help="Write JSONL progress events to stderr.")
 
     route = subparsers.add_parser(
         "route", help="Inspect a local source or URL and print the Raw route plan."
@@ -433,6 +484,34 @@ def probe_url(
         if timeout <= 0 or max_bytes <= 0 or max_redirects < 0:
             raise ProbeError("INVALID_ARGUMENT", "probe limits must be positive")
         normalized = normalize_public_http_url(source)
+        route = route_plan(normalized)
+        if route["platform"] in {"bilibili", "douyin", "youtube"}:
+            finished_at = datetime.now(timezone.utc).isoformat()
+            return {
+                "schema_version": FETCH_RECEIPT_VERSION,
+                "status": "ok",
+                "source_url": source,
+                "normalized_url": normalized,
+                "final_url": normalized,
+                "started_at": started_at,
+                "finished_at": finished_at,
+                "fetch_mode": "platform_route",
+                "http_status": None,
+                "content_type": None,
+                "content_length": None,
+                "sample_bytes": 0,
+                "sample_truncated": False,
+                "sample_sha256": hashlib.sha256(b"").hexdigest(),
+                "resolved_addresses": [],
+                "redirects": [],
+                "route_plan": route,
+                "robots": {
+                    "checked": False,
+                    "reason": "known platform URLs are delegated without a generic HTTP crawl",
+                },
+                "error": None,
+                "next_action": "platform_extractor",
+            }
         addresses = resolved_addresses or assert_public_network_target(normalized)
         client = opener or build_opener(redirect_handler)
         request = Request(
@@ -697,11 +776,11 @@ def platform_for(source: str) -> str:
     if not is_url(source):
         return "local"
     host = (urlparse(source).hostname or "").lower()
-    if "bilibili.com" in host or host == "b23.tv":
+    if host == "bilibili.com" or host.endswith(".bilibili.com") or host == "b23.tv":
         return "bilibili"
-    if "douyin.com" in host:
+    if host == "douyin.com" or host.endswith(".douyin.com"):
         return "douyin"
-    if "youtube.com" in host or host == "youtu.be":
+    if host == "youtube.com" or host.endswith(".youtube.com") or host == "youtu.be":
         return "youtube"
     return host or "web"
 
@@ -770,6 +849,211 @@ def route_plan(source: str) -> dict[str, Any]:
         "route": ["human_fallback"],
         "implementation_status": "unsupported",
     }
+
+
+def default_ingest_output(source: str) -> Path:
+    """Return a unique, human-readable bundle path for one immutable run."""
+    if is_url(source):
+        parsed = urlparse(source)
+        label = f"{parsed.hostname or 'url'}-{Path(parsed.path).stem or 'source'}"
+        identity = source
+    else:
+        local = Path(source).expanduser().resolve()
+        label = local.stem or "source"
+        identity = str(local)
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", label).strip("-._").lower() or "source"
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:8]
+    timestamp = f"{datetime.now():%Y%m%d-%H%M%S-%f}-{uuid.uuid4().hex[:8]}"
+    return (Path.cwd() / "raw" / f"{timestamp}-{slug[:64]}-{digest}").resolve()
+
+
+def _extractor_python(extractor: str) -> Path:
+    environment = {
+        "watch": "OKS_WATCH_PYTHON",
+        "rapidocr": "OKS_WATCH_PYTHON",
+        "markitdown": "OKS_DOCUMENT_PYTHON",
+        "mineru": "OKS_MINERU_PYTHON",
+    }[extractor]
+    configured = os.environ.get(environment)
+    if configured:
+        candidate = Path(configured).expanduser().resolve()
+        if not candidate.is_file():
+            raise FileNotFoundError(f"{environment} does not point to a Python executable: {candidate}")
+        return candidate
+
+    module = {
+        "watch": "watch_skill",
+        "rapidocr": "rapidocr",
+        "markitdown": "markitdown",
+        "mineru": "mineru",
+    }[extractor]
+    if importlib.util.find_spec(module) is not None:
+        return Path(sys.executable).resolve()
+
+    root = Path(__file__).resolve().parent.parent
+    environment_dir = {
+        "watch": ".venv-watch",
+        "rapidocr": ".venv-watch",
+        "markitdown": ".venv-document",
+        "mineru": ".venv-pdf",
+    }[extractor]
+    relative = Path("Scripts/python.exe") if os.name == "nt" else Path("bin/python")
+    candidate = root / environment_dir / relative
+    if candidate.is_file():
+        return candidate.resolve()
+    raise RuntimeError(
+        f"{extractor} environment is unavailable; set {environment} or install its optional dependency"
+    )
+
+
+def ingest_child_argv(
+    args: argparse.Namespace,
+    plan: dict[str, Any],
+    output: Path,
+    extractor_python: Path,
+    *,
+    mineru_result: Path | None = None,
+) -> list[str]:
+    """Build the explicit extractor command selected by the deterministic route."""
+    adapter = Path(__file__).resolve()
+    base = [str(extractor_python), str(adapter)]
+    extractor = plan["extractor"]
+    tier = canonical_evidence_tier(args.mode)
+    if extractor == "watch":
+        command = [*base, "watch", args.source, "--output", str(output)]
+        if plan["source_type"] == "audio" or tier == "quick":
+            command.append("--transcript-only")
+        if plan["source_type"] == "video" and tier == "quick":
+            command.append("--no-local-whisper")
+        command.extend(["--subtitle-langs", args.subtitle_langs, "--evidence-tier", tier])
+        timeout = getattr(args, "timeout_seconds", None)
+        if timeout is not None:
+            command.extend(["--timeout-seconds", str(timeout)])
+        if getattr(args, "progress", False):
+            command.append("--progress")
+    elif extractor == "rapidocr":
+        command = [*base, "image", args.source, "--output", str(output)]
+    elif extractor == "markitdown":
+        command = [*base, "markitdown", args.source, "--output", str(output)]
+    elif extractor == "mineru":
+        if mineru_result is None:
+            raise ValueError("mineru_result is required for the PDF packaging stage")
+        command = [
+            *base,
+            "mineru",
+            str(mineru_result),
+            "--source",
+            args.source,
+            "--output",
+            str(output),
+        ]
+    else:
+        raise ValueError(f"unsupported extractor: {extractor}")
+    if args.title:
+        command.extend(["--title", args.title])
+    if args.overwrite:
+        command.append("--overwrite")
+    return command
+
+
+def canonical_evidence_tier(mode: str) -> str:
+    """Keep the earlier fast/full spelling working while exposing stable tier names."""
+    return {"fast": "quick", "full": "forensic"}.get(mode, mode)
+
+
+def ingest_timeout_seconds(args: argparse.Namespace) -> float:
+    timeout = getattr(args, "timeout_seconds", None)
+    if timeout is not None:
+        if timeout <= 0:
+            raise ValueError("timeout-seconds must be positive")
+        return timeout
+    return 120.0 if canonical_evidence_tier(args.mode) == "quick" else 900.0
+
+
+def run_ingest(args: argparse.Namespace) -> int:
+    """Route and execute one source without adding Studio review or Wiki behavior."""
+    plan = route_plan(args.source)
+    extractor = plan.get("extractor")
+    if extractor is None:
+        raise RuntimeError(
+            "no installed Raw route matches this source; use a browser/manual snapshot for generic web pages"
+        )
+    if is_url(args.source) and plan["platform"] not in {"bilibili", "douyin", "youtube"}:
+        raise RuntimeError(
+            "direct non-platform URL acquisition is not yet provenance-safe in ingest; "
+            "use fetch followed by ingest on the local snapshot"
+        )
+    if not is_url(args.source) and not Path(args.source).expanduser().is_file():
+        raise FileNotFoundError(Path(args.source).expanduser().resolve())
+
+    output = (args.output or default_ingest_output(args.source)).expanduser().resolve()
+    extractor_python = _extractor_python(extractor)
+    timeout = ingest_timeout_seconds(args)
+    tier = canonical_evidence_tier(args.mode)
+    started = time.monotonic()
+    emit_progress(getattr(args, "progress", False), "routing", 0.02, int(timeout))
+    if extractor != "mineru":
+        command = ingest_child_argv(args, plan, output, extractor_python)
+        try:
+            completed = subprocess.run(command, check=False, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            emit_json({
+                "status": "partial",
+                "contract": SCHEMA_VERSION,
+                "source": args.source,
+                "evidence_tier": tier,
+                "error": {"code": "EXTRACTION_TIMEOUT", "retryable": True,
+                          "message": f"{tier} extraction exceeded {int(timeout)} seconds"},
+                "next_action": "retry_with_larger_timeout_or_quick_tier",
+            })
+            return 2
+        return completed.returncode
+
+    with tempfile.TemporaryDirectory(prefix="oks-mineru-") as temporary:
+        result_dir = Path(temporary)
+        mineru = subprocess.run(
+            [
+                str(extractor_python),
+                "-m",
+                "mineru",
+                "-p",
+                str(Path(args.source).expanduser().resolve()),
+                "-o",
+                str(result_dir),
+                "-b",
+                args.mineru_backend,
+                "-m",
+                args.mineru_method,
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        if mineru.returncode != 0:
+            detail = (mineru.stderr or mineru.stdout).strip()
+            raise RuntimeError(f"MinerU extraction failed: {detail[-2000:]}")
+        command = ingest_child_argv(
+            args,
+            plan,
+            output,
+            Path(sys.executable).resolve(),
+            mineru_result=result_dir,
+        )
+        remaining = max(0.1, timeout - (time.monotonic() - started))
+        try:
+            return subprocess.run(command, check=False, timeout=remaining).returncode
+        except subprocess.TimeoutExpired:
+            emit_json({
+                "status": "partial",
+                "contract": SCHEMA_VERSION,
+                "source": args.source,
+                "evidence_tier": tier,
+                "error": {"code": "EXTRACTION_TIMEOUT", "retryable": True,
+                          "message": f"{tier} extraction exceeded {int(timeout)} seconds"},
+                "next_action": "retry_with_larger_timeout_or_quick_tier",
+            })
+            return 2
 
 
 def common_metadata(
@@ -2203,6 +2487,52 @@ def _screen_change_scenes(
     return list(zip(boundaries, [*boundaries[1:], hi]))
 
 
+def subtitle_topic_anchors(segments: list[dict[str, Any]], max_frames: int) -> list[float]:
+    """Choose bounded visual anchors from subtitle topic shifts, without AI inference.
+
+    A long subtitle pause or sufficiently distant new speech segment is a
+    transparent topic boundary.  The cap is shared with the visual evidence
+    budget, so this never widens into a whole-video frame sweep.
+    """
+    if max_frames <= 0:
+        return []
+    anchors: list[float] = []
+    previous_end: float | None = None
+    previous_anchor: float | None = None
+    for segment in segments:
+        text = str(segment.get("text", "")).strip()
+        if not text:
+            continue
+        start = float(segment.get("start", 0.0))
+        gap = previous_end is not None and start - previous_end >= 2.5
+        distant = previous_anchor is None or start - previous_anchor >= 45.0
+        if previous_anchor is None or gap or distant:
+            anchors.append(round(start, 3))
+            previous_anchor = start
+        previous_end = float(segment.get("end", start))
+    if len(anchors) <= max_frames:
+        return anchors
+    if max_frames == 1:
+        return anchors[:1]
+    return [anchors[round(index * (len(anchors) - 1) / (max_frames - 1))] for index in range(max_frames)]
+
+
+def _watch_progress(enabled: bool, timeout_seconds: float | None):
+    started = time.monotonic()
+
+    def report(phase: str, fraction: float) -> None:
+        if timeout_seconds is None:
+            eta = None
+        elif fraction <= 0:
+            eta = int(timeout_seconds)
+        else:
+            elapsed = time.monotonic() - started
+            eta = max(0, int(elapsed * (1 - fraction) / fraction))
+        emit_progress(enabled, phase, fraction, eta)
+
+    return report
+
+
 def run_watch(args: argparse.Namespace) -> Path:
     # Watch does not expose detector/OCR strategy injection yet. Serialize the
     # short-lived module override so concurrent calls in one process cannot
@@ -2301,17 +2631,70 @@ def _run_watch_unlocked(args: argparse.Namespace) -> Path:
         os.environ[setting_name] = args.subtitle_langs
     get_settings.cache_clear()
     try:
-        result = watch(
-            args.source,
-            max_frames=args.max_frames,
-            transcript_only=args.transcript_only,
-            run_ocr=not args.transcript_only,
-            allow_local_whisper=not args.no_local_whisper,
-            allow_cloud_stt=False,
-            out_dir=work_dir,
-            use_cache=True,
-            whisper_model=args.asr_model,
-        )
+        progress = _watch_progress(getattr(args, "progress", False), args.timeout_seconds)
+        tier = getattr(args, "evidence_tier", "forensic")
+        if tier == "forensic" and not args.transcript_only:
+            emit_progress(getattr(args, "progress", False), "captions_preflight", 0.08, None)
+            caption_result = watch(
+                args.source,
+                transcript_only=True,
+                run_ocr=False,
+                allow_local_whisper=False,
+                allow_cloud_stt=False,
+                out_dir=work_dir / "captions",
+                use_cache=True,
+                whisper_model=args.asr_model,
+                on_progress=progress,
+            )
+            caption_payload = watch_payload(caption_result)
+            captions = caption_payload.get("transcript", {})
+            anchors = subtitle_topic_anchors(captions.get("segments", []), args.max_frames)
+            has_captions = watch_transcript_route(caption_payload) == "platform_caption"
+            if has_captions and anchors:
+                emit_progress(getattr(args, "progress", False), "subtitle_anchored_evidence", 0.35, None)
+                # Watch's perception normally detects scenes across the whole video.
+                # In this tier, reserve its entire frame budget for subtitle anchors.
+                watch_scenes.detect_scenes = lambda *_args, **_kwargs: []
+                result = watch(
+                    args.source,
+                    max_frames=len(anchors),
+                    cue_timestamps=anchors,
+                    transcript_only=False,
+                    run_ocr=True,
+                    allow_local_whisper=not args.no_local_whisper,
+                    allow_cloud_stt=False,
+                    out_dir=work_dir / "evidence",
+                    use_cache=True,
+                    whisper_model=args.asr_model,
+                    on_progress=progress,
+                )
+            else:
+                args.warning.append("未取得可用平台字幕主题点；完整取证回退为全片视觉采样")
+                result = watch(
+                    args.source,
+                    max_frames=args.max_frames,
+                    transcript_only=False,
+                    run_ocr=True,
+                    allow_local_whisper=not args.no_local_whisper,
+                    allow_cloud_stt=False,
+                    out_dir=work_dir,
+                    use_cache=True,
+                    whisper_model=args.asr_model,
+                    on_progress=progress,
+                )
+        else:
+            result = watch(
+                args.source,
+                max_frames=args.max_frames,
+                transcript_only=args.transcript_only,
+                run_ocr=not args.transcript_only,
+                allow_local_whisper=not args.no_local_whisper,
+                allow_cloud_stt=False,
+                out_dir=work_dir,
+                use_cache=True,
+                whisper_model=args.asr_model,
+                on_progress=progress,
+            )
         payload = watch_payload(result)
         if (
             enhanced_transcribe is not None
@@ -2330,6 +2713,8 @@ def _run_watch_unlocked(args: argparse.Namespace) -> Path:
                 }
             ]
         payload["extraction_options"] = {
+            "evidence_tier": tier,
+            "subtitle_topic_anchor_seconds": anchors if tier == "forensic" and not args.transcript_only else [],
             "hotwords": [item.strip() for item in (args.hotwords or "").split(",") if item.strip()],
             "initial_prompt_present": bool(args.initial_prompt),
             "asr_model": args.asr_model,
@@ -2703,7 +3088,7 @@ def validate_bundle(bundle: Path) -> dict[str, Any]:
                 continue
             if not (markdown_path.parent / reference).is_file():
                 errors.append(f"{markdown_path.name}引用不存在资产：{reference}")
-    return {
+    report = {
         "valid": not errors,
         "bundle": str(bundle),
         "schema_version": metadata.get("schema_version"),
@@ -2712,6 +3097,17 @@ def validate_bundle(bundle: Path) -> dict[str, Any]:
         "errors": errors,
         "warnings": warnings,
     }
+    if (bundle / "bundle.json").is_file():
+        v2_report = validate_bundle_v2(bundle)
+        report["valid"] = bool(report["valid"] and v2_report["valid"])
+        report["schema_version"] = v2_report.get("schema_version")
+        report["bundle_id"] = v2_report.get("bundle_id")
+        report["processing_status"] = v2_report.get("processing_status")
+        report["errors"] = [*report["errors"], *v2_report.get("errors", [])]
+        report["warnings"] = list(
+            dict.fromkeys([*report["warnings"], *v2_report.get("warnings", [])])
+        )
+    return report
 
 
 RAW_V2_VERSION = "raw-multimodal/v0.2"
@@ -2997,6 +3393,8 @@ def main() -> int:
             )
         if args.command == "image":
             return emit_bundle(run_image(args))
+        if args.command == "ingest":
+            return run_ingest(args)
         if args.command == "route":
             emit_json(route_plan(args.source), indent=2)
             return 0
@@ -3038,6 +3436,17 @@ def main() -> int:
             emit_json(report, indent=2)
             return 0 if report["valid"] else 2
         raise AssertionError(args.command)
+    except subprocess.TimeoutExpired as exc:
+        emit_json(
+            {
+                "status": "partial",
+                "contract": SCHEMA_VERSION,
+                "error": {"code": "EXTRACTION_TIMEOUT", "retryable": True,
+                          "message": f"extractor exceeded its deadline: {exc.cmd}"},
+                "next_action": "retry_with_larger_timeout_or_quick_tier",
+            }
+        )
+        return 2
     except Exception as exc:  # CLI boundary: failures must remain machine-readable.
         emit_json(
             {

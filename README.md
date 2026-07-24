@@ -31,10 +31,18 @@ pip install "oks-connector[watch]"      # video / audio via faster-whisper + rap
 pip install "oks-connector[formula]"    # formula OCR via paddleocr
 ```
 
+To test this fork directly from GitHub before a package release:
+
+```bash
+pipx install "git+https://github.com/1263-ux/oks-connector.git@codex/raw-poc-validation"
+```
+
 ## Use
 
 ```bash
 oks-connector --version
+oks-connector ingest <source>                      # auto-route; writes ./raw/<stable-name>/
+oks-connector ingest <video-url> --mode forensic --progress  # subtitle-anchored frames + OCR
 oks-connector route  <source>                       # print the extraction plan
 oks-connector image  <img>  --output <bundle_dir>   # OCR + bbox evidence
 oks-connector markitdown <docx> --output <bundle_dir>
@@ -42,6 +50,30 @@ oks-connector mineru <mineru_result> --source <pdf> --output <bundle_dir>
 oks-connector watch  <video> --output <bundle_dir>  # transcript + frames + OCR
 oks-connector validate <bundle_dir>                 # check a bundle against v0.1
 ```
+
+`ingest` is the one-command Level-1 entry point. Its default `--mode quick`
+(`fast` remains a compatible alias) keeps the first-run experience lightweight:
+platform videos use available captions without frame OCR or an automatic
+local-Whisper fallback. If captions are unavailable, the result stays
+failed/partial instead of silently starting a long model run.
+
+Use `--mode forensic` (`full` remains a compatible alias) for complete
+multimodal evidence. It first derives deterministic topic anchors from
+subtitle starts, long pauses, and bounded 45-second spacing, then spends the
+frame/OCR budget only at those timestamps. This avoids a default whole-video
+scene scan. If platform captions are unavailable, it explicitly falls back to
+the existing whole-video evidence route and records a warning.
+
+`--progress` writes JSONL stage events to stderr while stdout remains the final
+machine-readable result. `--timeout-seconds` bounds the child extractor (120
+seconds for `quick`, 900 seconds for `forensic` by default); a deadline returns
+`partial` with `EXTRACTION_TIMEOUT`, never a false completed bundle.
+
+The command dispatches to the isolated `.venv-watch`, `.venv-document`, or
+`.venv-pdf` environment when this repository layout is present. Installed or
+cloud deployments can set `OKS_WATCH_PYTHON`, `OKS_DOCUMENT_PYTHON`, and
+`OKS_MINERU_PYTHON`. Generic or authenticated webpages still require the
+separate browser/manual-snapshot acquisition layer.
 
 Output contract: `raw-multimodal/v0.1` — see `docs/raw-multimodal-standard.md`
 in the OKS repo.

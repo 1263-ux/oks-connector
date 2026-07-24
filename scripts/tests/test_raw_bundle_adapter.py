@@ -9,6 +9,8 @@ from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 
 MODULE_PATH = Path(__file__).parents[1] / "raw_bundle_adapter.py"
 SPEC = importlib.util.spec_from_file_location("raw_bundle_adapter", MODULE_PATH)
@@ -94,6 +96,28 @@ def test_probe_public_html_emits_fetch_receipt():
     assert receipt["http_status"] == 200
     assert receipt["robots"]["checked"] is False
     assert opener.requests[0][1] == 15.0
+
+
+def test_probe_delegates_known_platform_without_generic_dns_or_http():
+    opener = FakeProbeOpener(FakeProbeResponse(b"must not be read"))
+
+    receipt = adapter.probe_url(
+        "https://www.youtube.com/watch?v=abc123",
+        opener=opener,
+    )
+
+    assert receipt["status"] == "ok"
+    assert receipt["fetch_mode"] == "platform_route"
+    assert receipt["next_action"] == "platform_extractor"
+    assert receipt["route_plan"]["extractor"] == "watch"
+    assert receipt["resolved_addresses"] == []
+    assert opener.requests == []
+
+
+def test_platform_detection_requires_exact_domain_boundary():
+    assert adapter.platform_for("https://youtube.com/watch?v=abc") == "youtube"
+    assert adapter.platform_for("https://www.youtube.com/watch?v=abc") == "youtube"
+    assert adapter.platform_for("https://evil-youtube.com/watch?v=abc") == "evil-youtube.com"
 
 
 def test_probe_script_only_page_requires_browser_without_claiming_failure():
@@ -300,6 +324,112 @@ def test_route_plan_selects_mature_extractors():
     url_plan = adapter.route_plan("https://www.bilibili.com/video/BV123")
     assert url_plan["extractor"] == "watch"
     assert url_plan["route"][0] == "platform_caption"
+
+
+def test_ingest_defaults_to_quick_tier_and_unique_run_output(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    args = adapter.build_parser().parse_args(
+        ["ingest", "https://www.youtube.com/watch?v=abc123"]
+    )
+
+    first = adapter.default_ingest_output(args.source)
+    second = adapter.default_ingest_output(args.source)
+
+    assert args.mode == "quick"
+    assert first != second
+    assert first.parent == tmp_path / "raw"
+    assert "-www.youtube.com-watch-" in first.name
+    assert len(first.name.rsplit("-", 1)[-1]) == 8
+
+
+def test_ingest_fast_video_uses_caption_only_child_command(tmp_path):
+    args = Namespace(
+        source="https://www.youtube.com/watch?v=abc123",
+        output=None,
+        title=None,
+        mode="fast",
+        subtitle_langs="zh.*,en.*",
+        mineru_backend="pipeline",
+        mineru_method="auto",
+        overwrite=False,
+    )
+    output = tmp_path / "bundle"
+
+    command = adapter.ingest_child_argv(
+        args,
+        adapter.route_plan(args.source),
+        output,
+        Path("watch-python"),
+    )
+
+    assert command[2:5] == ["watch", args.source, "--output"]
+    assert "--transcript-only" in command
+    assert "--no-local-whisper" in command
+    assert command[command.index("--subtitle-langs"):command.index("--subtitle-langs") + 2] == ["--subtitle-langs", "zh.*,en.*"]
+    assert "--evidence-tier" in command
+    assert command[command.index("--evidence-tier") + 1] == "quick"
+
+
+def test_ingest_fast_audio_keeps_local_asr_available(tmp_path):
+    args = Namespace(
+        source=str(tmp_path / "voice.mp3"),
+        output=None,
+        title=None,
+        mode="fast",
+        subtitle_langs="zh.*,en.*",
+        mineru_backend="pipeline",
+        mineru_method="auto",
+        overwrite=False,
+    )
+
+    command = adapter.ingest_child_argv(
+        args,
+        adapter.route_plan(args.source),
+        tmp_path / "bundle",
+        Path("watch-python"),
+    )
+
+    assert "--transcript-only" in command
+    assert "--no-local-whisper" not in command
+
+
+def test_ingest_forensic_uses_subtitle_anchored_tier(tmp_path):
+    args = Namespace(
+        source="https://www.youtube.com/watch?v=abc123",
+        output=None,
+        title=None,
+        mode="forensic",
+        subtitle_langs="zh.*,en.*",
+        mineru_backend="pipeline",
+        mineru_method="auto",
+        overwrite=False,
+    )
+
+    command = adapter.ingest_child_argv(
+        args, adapter.route_plan(args.source), tmp_path / "bundle", Path("watch-python")
+    )
+
+    assert "--transcript-only" not in command
+    assert command[command.index("--evidence-tier") + 1] == "forensic"
+
+
+def test_subtitle_topic_anchors_are_bounded_and_gap_aware():
+    segments = [
+        {"start": 0, "end": 2, "text": "opening"},
+        {"start": 8, "end": 10, "text": "next topic"},
+        {"start": 15, "end": 16, "text": "detail"},
+        {"start": 70, "end": 72, "text": "later topic"},
+    ]
+
+    assert adapter.subtitle_topic_anchors(segments, 12) == [0.0, 8.0, 15.0, 70.0]
+    assert adapter.subtitle_topic_anchors(segments, 2) == [0.0, 70.0]
+
+
+def test_ingest_rejects_generic_web_url_without_claiming_extraction():
+    args = adapter.build_parser().parse_args(["ingest", "https://example.com/article"])
+
+    with pytest.raises(RuntimeError, match="browser/manual snapshot"):
+        adapter.run_ingest(args)
 
 
 def test_migrated_route_matrix_covers_declared_modalities_and_platforms():
@@ -896,6 +1026,59 @@ def test_finalize_v2_preserves_legacy_content_and_adds_provenance(monkeypatch, t
     assert manifest["sources"][0]["snapshot_kind"] == "content"
     assert manifest["sources"][0]["content_hash_status"] == "verified"
     assert (bundle / "source" / "primary.html").is_file()
+
+
+def test_default_validator_reports_v2_manifest_contract(monkeypatch, tmp_path):
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    monkeypatch.setattr(
+        adapter,
+        "validate_bundle_v2",
+        lambda _: {
+            "valid": True,
+            "schema_version": adapter.RAW_V2_VERSION,
+            "bundle_id": "bundle-1",
+            "processing_status": "partial",
+            "errors": [],
+            "warnings": ["v2 warning"],
+        },
+    )
+    for name in ("raw.md", "content.md"):
+        (bundle / name).write_text("# Raw\n", encoding="utf-8")
+    (bundle / "metadata.json").write_text(
+        json.dumps(
+            {
+                "schema_version": adapter.SCHEMA_VERSION,
+                "processing_status": "partial",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (bundle / "evidence.jsonl").write_text(
+        '{"kind":"text","method":"fixture","locator":{}}\n',
+        encoding="utf-8",
+    )
+    (bundle / "quality-report.json").write_text(
+        json.dumps(
+            {
+                "evidence_count": 1,
+                "coverage_status": "passed",
+                "coverage_checks": {
+                    "evidence": {"expected": 1, "observed": 1, "status": "passed"}
+                },
+                "warnings": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (bundle / "bundle.json").write_text("{}", encoding="utf-8")
+
+    report = adapter.validate_bundle(bundle)
+
+    assert report["valid"] is True
+    assert report["schema_version"] == adapter.RAW_V2_VERSION
+    assert report["bundle_id"] == "bundle-1"
+    assert report["warnings"] == ["v2 warning"]
 
 
 def test_finalize_v2_marks_platform_reference_without_claiming_media_hash(monkeypatch, tmp_path):
